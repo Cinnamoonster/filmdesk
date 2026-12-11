@@ -171,6 +171,7 @@ class FilmDeskEngine:
         self.viewshape: tuple[int, ...] | None = None
         self.last_change: float = 0.0
         self.last_time: float | None = None
+        self._last_usb_keepalive: float = 0.0
         self.fps: float = 0.0
 
         self.reset_session("135", 18.0, 4.75, 1.2, scan_mode=self.scan_mode)
@@ -1485,6 +1486,14 @@ class FilmDeskEngine:
             return
 
         if self.mode == "usb" and not self.target():
+            # Keep Canon EOS awake (sends PTP KeepDeviceOn 0x911d via wait_for_event) when AutoPowerOff=60s
+            if self.cam is not None and now - self._last_usb_keepalive > 15.0:
+                self._last_usb_keepalive = now
+                if hasattr(self.cam, "_drain_events"):
+                    try:
+                        self.cam._drain_events(2, timeout_ms=5)
+                    except Exception:
+                        pass
             self.publish()
             return
 

@@ -93,6 +93,52 @@ def _release_macos_ptp_for_claim() -> None:
     time.sleep(0.15)
 
 
+def _reset_canon_usb_port_macos(vid: int = 0x04A9, pid: int = 0x3199) -> bool:
+    """Unstall wedged USB bulk endpoints (DATA0/DATA1 toggle mismatch on USB hubs) via libusb."""
+    if sys.platform != "darwin":
+        return False
+    import ctypes
+    import glob
+
+    _release_macos_ptp_for_claim()
+    pkg_dir = Path(__file__).resolve().parents[3]
+    candidates = [
+        *glob.glob(str(pkg_dir / ".venv/lib/python*/site-packages/gphoto2/lib*/*usb-1.0*.dylib")),
+        "/opt/homebrew/lib/libusb-1.0.dylib",
+        "/usr/local/lib/libusb-1.0.dylib",
+    ]
+    dylib = next((p for p in candidates if os.path.exists(p)), None)
+    if not dylib:
+        return False
+    try:
+        lu = ctypes.CDLL(dylib)
+        ctx = ctypes.c_void_p()
+        if lu.libusb_init(ctypes.byref(ctx)) != 0:
+            return False
+        try:
+            lu.libusb_open_device_with_vid_pid.restype = ctypes.c_void_p
+            lu.libusb_open_device_with_vid_pid.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16]
+            dh = lu.libusb_open_device_with_vid_pid(ctx, vid, pid)
+            if not dh:
+                return False
+            handle = ctypes.c_void_p(dh)
+            try:
+                lu.libusb_claim_interface(handle, 0)
+                lu.libusb_clear_halt(handle, 0x02)
+                lu.libusb_clear_halt(handle, 0x81)
+                lu.libusb_reset_device(handle)
+                lu.libusb_release_interface(handle, 0)
+            finally:
+                lu.libusb_close(handle)
+        finally:
+            lu.libusb_exit(ctx)
+        time.sleep(0.55)
+        _release_macos_ptp_for_claim()
+        return True
+    except Exception:
+        return False
+
+
 class GPhotoCamera(CameraBackend):
     """Single-owner serial libgphoto2 USB backend."""
 
@@ -188,9 +234,16 @@ class GPhotoCamera(CameraBackend):
             port_info = ports.get_info(ports.lookup_path(selected.port))
 
             last_err: Exception | None = None
-            for attempt in range(2):
+            for attempt in range(3):
                 if sys.platform == "darwin":
                     _release_macos_ptp_for_claim()
+                if attempt > 0:
+                    ports = gp.PortInfoList()
+                    ports.load()
+                    fresh_devices = list_usb_cameras()
+                    match_dev = next((d for d in fresh_devices if d.model == selected.model), selected)
+                    selected = match_dev
+                    port_info = ports.get_info(ports.lookup_path(selected.port))
                 cam = gp.Camera()
                 cam.set_abilities(ability)
                 cam.set_port_info(port_info)
@@ -202,7 +255,11 @@ class GPhotoCamera(CameraBackend):
                 except Exception as init_exc:
                     last_err = init_exc
                     self.close()
-                    if getattr(init_exc, "code", None) in (-53, -110, -10) and attempt == 0:
+                    err_code = getattr(init_exc, "code", None)
+                    if err_code in (-10, -7, -52, -34) and attempt < 2 and sys.platform == "darwin":
+                        _reset_canon_usb_port_macos()
+                        continue
+                    if err_code in (-53, -110) and attempt < 2:
                         time.sleep(0.35)
                         continue
                     raise
@@ -292,8 +349,11 @@ class GPhotoCamera(CameraBackend):
             "python_gphoto2": str(getattr(gp, "__version__", "")),
         }
 
-    def set_value(self, name: str, value: str) -> str:
+    def set_value(self, name: str, value: str, *, fast: bool = False) -> str:
         cam = self._camera()
+        if fast and name == "shutterspeed":
+            self._set_shutter_fast(value)
+            return value
         if name not in WRITABLE_CAMERA_FIELDS:
             raise ValueError("仅允许调节 ISO、快门、白平衡与存储目标。")
         try:
@@ -337,6 +397,28 @@ class GPhotoCamera(CameraBackend):
         if last_exc is not None:
             raise RuntimeError(f"设置或回读 {name} 失败。" + explain_gp_error(last_exc)) from last_exc
         raise RuntimeError(f"{name} 回读为 {actual}，请重新读取参数并检查拍摄模式。")
+
+    def _set_shutter_fast(self, value: str) -> None:
+        """Low-overhead shutter switch for multi-shot bracketing (avoids triple widget roundtrips)."""
+        cam = self._camera()
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                widget = cam.get_single_config("shutterspeed")
+                widget.set_value(value)
+                cam.set_single_config("shutterspeed", widget)
+                time.sleep(0.12 + 0.06 * attempt)
+                self._drain_events(20, timeout_ms=10)
+                return
+            except Exception as exc:
+                last_exc = exc
+                if getattr(exc, "code", None) in (-110, -53, -7) and attempt < 2:
+                    time.sleep(0.25 * (attempt + 1))
+                    self._drain_events(30, timeout_ms=15)
+                    continue
+                raise RuntimeError(f"切换包围快门 {value} 失败。" + explain_gp_error(exc)) from exc
+        if last_exc is not None:
+            raise RuntimeError(f"切换包围快门 {value} 失败。" + explain_gp_error(last_exc)) from last_exc
 
     def preview_jpeg(self) -> bytes:
         cam = self._camera()
@@ -434,15 +516,36 @@ class GPhotoCamera(CameraBackend):
         self._drain_events(120, timeout_ms=25)
 
     def _pause_liveview_for_capture(self, *, force_toggle: bool = False) -> None:
-        """Cleanly exit EOS LiveView, force physical mirror down, and drain queued PTP events."""
+        """Cleanly exit EOS LiveView, drop physical mirror once, and drain queued PTP events.
+
+        Hardware-verified on Canon EOS 5D Mark II:
+        - LiveView ON sets 'output' (EVFOutputDevice) != 'Off' and 'viewfinder' = 1.
+        - Setting 'viewfinder' = 0 immediately sets 'output' = 'Off' and drops the physical mirror,
+          even though 'viewfinder' may still read 1 briefly. NEVER set 'viewfinder' = 1 on EOS here,
+          as kicking the mirror up right before dropping it wedges DIGIC 4!
+        """
         cam = self._camera()
         gp = self._gp
         need_drop = self._lv_active or force_toggle
         if not need_drop:
             return
-        self._drain_events(40, timeout_ms=10)
+        self._drain_events(30, timeout_ms=10)
         if not hasattr(cam, "get_single_config") or not hasattr(gp, "GP_WIDGET_TOGGLE"):
             self._lv_active = False
+            return
+
+        has_output_widget = False
+        output_is_off = False
+        try:
+            out_w = cam.get_single_config("output")
+            has_output_widget = True
+            output_is_off = str(out_w.get_value()).strip().casefold() == "off"
+        except Exception:
+            has_output_widget = False
+
+        if has_output_widget and output_is_off and not force_toggle:
+            self._lv_active = False
+            self._drain_events(25, timeout_ms=10)
             return
 
         dropped = False
@@ -452,29 +555,34 @@ class GPhotoCamera(CameraBackend):
                 if vf.get_type() != gp.GP_WIDGET_TOGGLE or vf.get_readonly():
                     break
                 cur_val = int(vf.get_value())
-                if cur_val == 0 and need_drop:
+                if cur_val == 0 and has_output_widget and not output_is_off:
+                    out_w = cam.get_single_config("output")
+                    out_w.set_value("Off")
+                    cam.set_single_config("output", out_w)
+                    dropped = True
+                    break
+                if cur_val == 0 and not has_output_widget and need_drop:
                     try:
                         vf.set_value(1)
                         cam.set_single_config("viewfinder", vf)
-                        time.sleep(0.05)
-                        self._drain_events(20, timeout_ms=10)
                         vf = cam.get_single_config("viewfinder")
                     except Exception:
                         pass
-                vf.set_value(0)
-                cam.set_single_config("viewfinder", vf)
-                dropped = True
+                if cur_val != 0 or not has_output_widget:
+                    vf.set_value(0)
+                    cam.set_single_config("viewfinder", vf)
+                    dropped = True
                 break
             except Exception as exc:
                 if getattr(exc, "code", None) in (-110, -7, -53) and attempt < 3:
                     time.sleep(0.20 * (attempt + 1))
-                    self._drain_events(40, timeout_ms=15)
+                    self._drain_events(30, timeout_ms=12)
                     continue
                 break
 
         if dropped or need_drop:
-            time.sleep(0.45)
-        self._drain_events(60, timeout_ms=12)
+            time.sleep(0.52)
+        self._drain_events(40, timeout_ms=12)
         self._lv_active = False
 
     def _recover_prerelease_mirror(self) -> None:
@@ -558,9 +666,13 @@ class GPhotoCamera(CameraBackend):
         last_exc: Exception | None = None
         for attempt in range(2):
             if sys.platform == "darwin":
-                _release_macos_ptp_for_claim()
+                _reset_canon_usb_port_macos()
             ports = gp.PortInfoList()
             ports.load()
+            fresh_devices = list_usb_cameras()
+            match_dev = next((d for d in fresh_devices if d.model == self._model), None)
+            if match_dev is not None:
+                self._port = match_dev.port
             idx = ports.lookup_path(self._port) if self._port else -1
             pinfo = ports.get_info(idx) if idx >= 0 else self._port_info
             cam = gp.Camera()
@@ -622,7 +734,7 @@ class GPhotoCamera(CameraBackend):
         stem = Path(target_stem_path)
         is_pair, fields = preflight_result if preflight_result is not None else self.preflight_capture()
         self._pause_liveview_for_capture()
-        if is_pair:
+        if is_pair and self._ability is None:
             self._ensure_cf_baseline()
         shutter_str = str(fields.get("shutterspeed", {}).get("value", "")).strip() if fields else ""
         from .shutter import parse_shutter_seconds
@@ -649,7 +761,7 @@ class GPhotoCamera(CameraBackend):
     ) -> CaptureResult:
         if is_pair:
             self._restart_lv = True
-            pair_timeout = max(self._dual_timeout, float(exposure_sec) + 18.0)
+            pair_timeout = max(min(self._dual_timeout, 8.0), float(exposure_sec) + 8.0)
             info = dual.capture_pair_ex(
                 self._camera(),
                 self._gp,
@@ -765,7 +877,7 @@ class GPhotoCamera(CameraBackend):
         use_defer = bool(is_pair and defer_raw)
 
         self._pause_liveview_for_capture()
-        if is_pair:
+        if is_pair and self._ability is None:
             self._ensure_cf_baseline()
 
         if len(steps) == 1:
@@ -811,13 +923,16 @@ class GPhotoCamera(CameraBackend):
                             on_step(_i, len(steps), _st)
 
                 if idx > 1:
-                    _notify_stage("等待机身缓存写入")
-                    self._settle_camera(0.28 if use_defer else 0.38)
+                    _notify_stage("等待 CF 卡原片落盘")
+                    self._settle_camera(1.15 if use_defer else 0.38)
                 if st.shutter != current_shutter:
                     _notify_stage(f"切换快门至 {st.shutter}s")
-                    self.set_value("shutterspeed", st.shutter)
+                    try:
+                        self.set_value("shutterspeed", st.shutter, fast=True)
+                    except TypeError:
+                        self.set_value("shutterspeed", st.shutter)
                     current_shutter = st.shutter
-                    self._settle_camera(0.20)
+                    self._settle_camera(0.18)
                 else:
                     _notify_stage(f"准备触发 {st.shutter}s")
                 shot_stem = stem.with_name(stem.name + st.suffix) if st.suffix else stem
@@ -880,8 +995,11 @@ class GPhotoCamera(CameraBackend):
             self._restart_lv = True
             if current_shutter != base_shutter:
                 try:
-                    self._settle_camera(0.22 if completed_all else 0.15)
-                    self.set_value("shutterspeed", base_shutter)
+                    self._settle_camera((0.95 if use_defer else 0.30) if completed_all else 0.35)
+                    try:
+                        self.set_value("shutterspeed", base_shutter, fast=True)
+                    except TypeError:
+                        self.set_value("shutterspeed", base_shutter)
                 except Exception:
                     pass
         assert primary_res is not None

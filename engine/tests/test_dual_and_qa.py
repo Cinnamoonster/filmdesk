@@ -344,6 +344,8 @@ def test_prerelease_mirror_up_recovers_once_while_uncertain_io_never_retries(tmp
 class FakeEOS5D2AsyncCFDevice(FakeGPhotoDevice):
     """Models Canon 5D2 async trigger_capture() + CF card DCIM storage + optional 0x9116 USB timeout."""
 
+    capture = None
+
     def __init__(self, *, log_sink=None, timeout_on_shot: int = 0):
         super().__init__(first_ext=".CR2")
         self.log_sink = log_sink

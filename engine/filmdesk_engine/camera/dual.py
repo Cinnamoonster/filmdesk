@@ -248,12 +248,15 @@ def capture_pair_ex(
     stage = "drain_events"
     prerelease_rejected = False
     trigger_fired = False
-    use_async_trigger = callable(getattr(cam, "trigger_capture", None))
+    # Use async trigger_capture ONLY when camera lacks standard blocking capture (or explicit async mock)
+    use_async_trigger = not callable(getattr(cam, "capture", None)) and callable(
+        getattr(cam, "trigger_capture", None)
+    )
     timeout_ev = getattr(gp, "GP_EVENT_TIMEOUT", 0)
 
     try:
-        # Lightweight pre-trigger drain (libgphoto2 also clears stale EOS events inside trigger_capture)
-        for _ in range(30):
+        # Lightweight pre-trigger drain
+        for _ in range(20):
             ev_type, _ev_data = cam.wait_for_event(10)
             if ev_type == timeout_ev:
                 break
