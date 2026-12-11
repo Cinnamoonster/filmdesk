@@ -233,10 +233,28 @@ def recommend_shutter_from_raw(
         return ideal, s_label, eff_boost
 
     history_list = list(prior_calib_shots or [])
-    clean_priors = [
-        h for h in history_list
-        if float(h.get("clip_pct", 100.0)) < 0.15 and float(h.get("p999", 0.0)) > 0.5 and float(h.get("sec", 0.0)) > 0
-    ]
+
+    def _is_consistent_clean_prior(h: dict[str, Any]) -> bool:
+        if not (
+            float(h.get("clip_pct", 100.0)) < 0.15
+            and float(h.get("p999", 0.0)) > 0.5
+            and float(h.get("sec", 0.0)) > 0
+        ):
+            return False
+        # Guard against backlight brightness / framing changes mid-calibration:
+        # if the current shot is heavily clipped, a prior taken under the SAME illumination
+        # must linearly extrapolate well past 100% saturation at meas_sec.
+        if clip_pct > max_allowed_0ev_clip:
+            ratio = meas_sec / float(h["sec"])
+            pred_p999 = float(h["p999"]) * ratio
+            if pred_p999 < 115.0 + 0.60 * clip_pct:
+                return False
+            h_p92 = h.get("p92")
+            if clip_pct >= 12.0 and isinstance(h_p92, (int, float)) and float(h_p92) * ratio < 82.0:
+                return False
+        return True
+
+    clean_priors = [h for h in history_list if _is_consistent_clean_prior(h)]
 
     single_safe_label: str | None = None
     hdr_boost_ev = 0.0
@@ -283,11 +301,14 @@ def recommend_shutter_from_raw(
         else:
             ideal_base_sec = _clamp_hdr_range(step_sec)
 
-    # Strict monotonic anti-oscillation ceiling: never recommend >= any shutter proven to over-clip!
+    # Strict monotonic anti-oscillation ceiling: never recommend >= any shutter proven to over-clip
+    # under the current illumination (ignore stale ceilings if current shot at >= that shutter is clean).
     overclipped_secs = [
         float(h["sec"])
         for h in history_list
-        if float(h.get("clip_pct", 0.0)) > max_allowed_0ev_clip and float(h.get("sec", 0.0)) > 0
+        if float(h.get("clip_pct", 0.0)) > max_allowed_0ev_clip
+        and float(h.get("sec", 0.0)) > 0
+        and not (clip_pct < 0.15 and float(h["sec"]) <= meas_sec * 1.05)
     ]
     if clip_pct > max_allowed_0ev_clip:
         overclipped_secs.append(meas_sec)

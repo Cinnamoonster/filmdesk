@@ -296,7 +296,7 @@ def estimate_negadoctor_params(
 
     sh, sw = sub.shape[:2]
     inner = np.zeros((sh, sw), dtype=bool)
-    inner[int(sh * 0.12) : max(int(sh * 0.12) + 1, int(sh * 0.88)), int(sw * 0.12) : max(int(sw * 0.12) + 1, int(sw * 0.88))] = True
+    inner[int(sh * 0.03) : max(int(sh * 0.03) + 1, int(sh * 0.97)), int(sw * 0.03) : max(int(sw * 0.03) + 1, int(sw * 0.97))] = True
     # Exclude pure unmapped borders and clipped bare-backlight regions
     sub_peak = float(sub[valid].max())
     hi_cap = sub_peak * 0.985 if sub_peak > 1.05 else 0.96

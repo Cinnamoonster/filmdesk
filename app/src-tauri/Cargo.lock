@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "filmdesk"
-version = "1.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",

@@ -5,6 +5,7 @@ cameras are surfaced as experimental so open-source users can probe and test the
 """
 from __future__ import annotations
 
+from collections import deque
 import os
 import shutil
 import subprocess
@@ -98,10 +99,42 @@ class GPhotoCamera(CameraBackend):
         self._gp = None
         self._cam = None
         self._restart_lv = False
+        self._lv_active = False
+        self._lv_frames = 0
+        self._gp_logs: deque[str] = deque(maxlen=40)
+        self._gp_log_handle: Any = None
         self._model = ""
         self._port = ""
         self._profile: CameraProfile = lookup_profile(None)
         self._dual_timeout = dual_timeout
+
+    def _on_gp_log(self, _level: int, domain: str, message: str, *_extra: Any) -> None:
+        text = str(message or "").strip()
+        if not text:
+            return
+        dom = str(domain or "gp").strip()
+        line = f"{dom}: {text}"
+        if not self._gp_logs or self._gp_logs[-1] != line:
+            self._gp_logs.append(line)
+
+    def _attach_gp_logger(self) -> None:
+        gp = self._gp
+        if gp is None or self._gp_log_handle is not None:
+            return
+        add_fn = getattr(gp, "gp_log_add_func", None)
+        lvl = getattr(gp, "GP_LOG_VERBOSE", getattr(gp, "GP_LOG_ERROR", 0))
+        if callable(add_fn):
+            try:
+                self._gp_log_handle = add_fn(lvl, self._on_gp_log)
+            except Exception:
+                self._gp_log_handle = None
+
+    def clear_gp_logs(self) -> None:
+        self._gp_logs.clear()
+
+    def recent_gp_logs(self, limit: int = 5) -> list[str]:
+        items = list(self._gp_logs)
+        return items[-limit:] if limit > 0 else items
 
     @property
     def is_demo(self) -> bool:
@@ -120,6 +153,7 @@ class GPhotoCamera(CameraBackend):
             raise RuntimeError("无法加载 python-gphoto2，请确认当前安装包包含 libgphoto2 驱动。") from exc
 
         self._gp = gp
+        self._attach_gp_logger()
         try:
             devices = list_usb_cameras()
             if not devices:
@@ -174,6 +208,9 @@ class GPhotoCamera(CameraBackend):
             self._port = selected.port
             self._profile = lookup_profile(selected.model)
             self._restart_lv = False
+            self._lv_active = False
+            self._lv_frames = 0
+            self.clear_gp_logs()
         except Exception as exc:
             self.close()
             if isinstance(exc, RuntimeError) and not hasattr(exc, "code"):
@@ -301,6 +338,12 @@ class GPhotoCamera(CameraBackend):
                 data = bytes(frame.get_data_and_size())
                 if not data.startswith(b"\xff\xd8") or b"\xff\xd9" not in data:
                     raise ValueError("未收到完整的 JPEG 预览。")
+                self._lv_active = True
+                self._lv_frames += 1
+                # Periodically drain EOS PTP events (~once per second at 12fps) so long LiveView
+                # framing/focusing sessions never overflow the 5D2 internal PTP event queue.
+                if self._lv_frames % 12 == 0:
+                    self._drain_events(12, timeout_ms=2)
                 return data
             except Exception as exc:
                 if not resume or attempt == 2:
@@ -308,12 +351,15 @@ class GPhotoCamera(CameraBackend):
                         "读取实时取景失败，请确认机身已开启静止图像实时显示。" + explain_gp_error(exc)
                     ) from exc
                 time.sleep(0.20 * (attempt + 1))
+                self._drain_events(30, timeout_ms=10)
                 if attempt == 1:
                     try:
                         vf = cam.get_single_config("viewfinder")
                         if vf.get_type() == self._gp.GP_WIDGET_TOGGLE and not vf.get_readonly():
                             vf.set_value(1)
                             cam.set_single_config("viewfinder", vf)
+                            time.sleep(0.08)
+                            self._drain_events(20, timeout_ms=10)
                     except Exception:
                         pass
         raise RuntimeError("实时取景重试耗尽。")
@@ -321,6 +367,9 @@ class GPhotoCamera(CameraBackend):
     def close(self) -> None:
         cam, self._cam = self._cam, None
         self._restart_lv = False
+        self._lv_active = False
+        self._lv_frames = 0
+        self._gp_log_handle = None
         if cam is not None:
             try:
                 cam.exit()
@@ -328,7 +377,12 @@ class GPhotoCamera(CameraBackend):
                 pass
 
     def preflight_capture(self) -> tuple[bool, dict[str, Any]]:
-        """Validate camera settings before creating session folders or firing the shutter."""
+        """Pause active LiveView, drain queued PTP events, and validate camera settings before capture."""
+        if self._lv_active:
+            self._restart_lv = True
+            self._pause_liveview_for_capture()
+        else:
+            self._drain_events(120, timeout_ms=15)
         fields = self.info()["fields"]
 
         def current(field_name: str) -> str:
@@ -367,21 +421,59 @@ class GPhotoCamera(CameraBackend):
             time.sleep(delay_s)
         self._drain_events(120, timeout_ms=25)
 
-    def _pause_liveview_for_capture(self) -> None:
-        """Cleanly exit EOS LiveView and drain queued PTP events before capture or target switch."""
+    def _pause_liveview_for_capture(self, *, force_toggle: bool = False) -> None:
+        """Cleanly exit EOS LiveView, force physical mirror down, and drain queued PTP events."""
         cam = self._camera()
         gp = self._gp
+        # Drain pending LiveView PropValueChanged / OLCInfoChanged events first so libgphoto2
+        # refreshes EVFOutputDevice before we inspect or write the 'viewfinder' widget.
+        self._drain_events(250, timeout_ms=10)
+        need_drop = self._lv_active or force_toggle
         if not hasattr(cam, "get_single_config") or not hasattr(gp, "GP_WIDGET_TOGGLE"):
+            self._lv_active = False
             return
-        try:
-            vf = cam.get_single_config("viewfinder")
-            if vf.get_type() == gp.GP_WIDGET_TOGGLE and not vf.get_readonly() and int(vf.get_value()) != 0:
+
+        dropped = False
+        for attempt in range(4):
+            try:
+                vf = cam.get_single_config("viewfinder")
+                if vf.get_type() != gp.GP_WIDGET_TOGGLE or vf.get_readonly():
+                    break
+                cur_val = int(vf.get_value())
+                if cur_val == 0 and not need_drop:
+                    break
+                if cur_val == 0 and need_drop:
+                    # capture_preview() raises the EOS 5D2 mirror via EVFOutputDevice without
+                    # flipping libgphoto2's cached 'viewfinder' widget from 0 to 1. Sync widget
+                    # to 1 first so set_value(0) marks gp_widget_changed=1 and actually drops mirror!
+                    try:
+                        vf.set_value(1)
+                        cam.set_single_config("viewfinder", vf)
+                        time.sleep(0.06)
+                        self._drain_events(40, timeout_ms=10)
+                        vf = cam.get_single_config("viewfinder")
+                    except Exception:
+                        pass
                 vf.set_value(0)
                 cam.set_single_config("viewfinder", vf)
-                time.sleep(0.35)
-        except Exception:
-            pass
-        self._drain_events(120, timeout_ms=20)
+                dropped = True
+                break
+            except Exception as exc:
+                if getattr(exc, "code", None) in (-110, -7, -53) and attempt < 3:
+                    time.sleep(0.20 * (attempt + 1))
+                    self._drain_events(80, timeout_ms=20)
+                    continue
+                break
+
+        if dropped or need_drop:
+            time.sleep(0.48)
+        self._drain_events(300, timeout_ms=15)
+        self._lv_active = False
+
+    def _recover_prerelease_mirror(self) -> None:
+        """Force mirror-down + settle when Canon EOS firmware rejected 0x910f pre-release."""
+        self._pause_liveview_for_capture(force_toggle=True)
+        self._settle_camera(0.40)
 
     def capture(self, target_stem_path: Path, *, preflight_result: tuple[bool, dict[str, Any]] | None = None) -> CaptureResult:
         cam = self._camera()
@@ -408,6 +500,9 @@ class GPhotoCamera(CameraBackend):
                 stem,
                 timeout=pair_timeout,
                 on_progress=on_progress,
+                gp_log_clear=self.clear_gp_logs,
+                gp_log_getter=self.recent_gp_logs,
+                on_prerelease_recover=self._recover_prerelease_mirror,
             )
             return CaptureResult(primary_path=raw_path, jpeg_path=jpg_path, is_raw=True)
 
@@ -424,19 +519,44 @@ class GPhotoCamera(CameraBackend):
             pass
 
         self._restart_lv = True
-        self._drain_events(80, timeout_ms=15)
+        self._drain_events(200, timeout_ms=15)
+        prerelease_rejected = False
         try:
             if on_progress:
                 on_progress("快门曝光中")
-            remote = cam.capture(self._gp.GP_CAPTURE_IMAGE)
+            self.clear_gp_logs()
+            try:
+                remote = cam.capture(self._gp.GP_CAPTURE_IMAGE)
+            except Exception as cap_exc:
+                c_logs = self.recent_gp_logs()
+                if dual.is_prerelease_mirror_or_busy(cap_exc, c_logs):
+                    if on_progress:
+                        on_progress("等待反光板复位后触发快门")
+                    self._recover_prerelease_mirror()
+                    self.clear_gp_logs()
+                    try:
+                        remote = cam.capture(self._gp.GP_CAPTURE_IMAGE)
+                    except Exception as retry_exc:
+                        prerelease_rejected = dual.is_prerelease_mirror_or_busy(retry_exc, self.recent_gp_logs())
+                        raise
+                else:
+                    prerelease_rejected = any("failed to release" in line.casefold() for line in c_logs)
+                    raise
             if on_progress:
                 on_progress(f"回传 RAW ({Path(remote.name).suffix.upper()})")
             obj = cam.file_get(remote.folder, remote.name, self._gp.GP_FILE_TYPE_NORMAL)
             data = bytes(obj.get_data_and_size())
             self._drain_events(60, timeout_ms=15)
         except Exception as exc:
+            log_hint = dual._classify_gp_capture_logs(self.recent_gp_logs())
+            if prerelease_rejected:
+                raise RuntimeError(
+                    f"机身在快门释放前拒绝了本次拍摄（未产生曝光）。{explain_gp_error(exc)}{log_hint}"
+                ) from exc
             raise RuntimeError(
-                "快门或下载未确认，已停止。请先核对相机和存储卡，切勿直接重复拍摄。" + explain_gp_error(exc)
+                "快门或下载未确认，已停止。请先核对相机和存储卡，切勿直接重复拍摄。"
+                + explain_gp_error(exc)
+                + log_hint
             ) from exc
 
         ext = Path(remote.name).suffix.upper()

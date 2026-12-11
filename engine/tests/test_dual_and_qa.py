@@ -171,3 +171,170 @@ def test_dual_capture_both_orders_timeout_ram_block_and_post_qa(tmp_path: Path):
     assert not (eng.out / "tile_002.CR2").exists()
     assert not (eng.out / "tile_002.JPG").exists()
     assert len(list(eng.out.glob("retake-*"))) == 3
+
+
+class _FakeToggleWidget:
+    """Mimics libgphoto2 GP_WIDGET_TOGGLE where set_value only marks changed when value differs."""
+
+    def __init__(self, val: int):
+        self._initial = int(val)
+        self._val = int(val)
+        self.changed = False
+
+    def get_type(self):
+        return 3  # GP_WIDGET_TOGGLE
+
+    def get_readonly(self):
+        return False
+
+    def get_value(self):
+        return self._val
+
+    def set_value(self, v: int):
+        v = int(v)
+        if v != self._initial:
+            self.changed = True
+        self._val = v
+
+
+class FakeEOS5D2QuirkDevice(FakeGPhotoDevice):
+    """Models Canon 5D2 + libgphoto2 2.5.34: capture_preview raises mirror without updating viewfinder=0->1."""
+
+    def __init__(self, *, log_sink=None, fail_mode: str | None = None):
+        super().__init__(first_ext=".CR2")
+        self.physical_mirror_up = False
+        self.cached_vf_val = 0
+        self.capture_attempts = 0
+        self.drain_calls = 0
+        self.log_sink = log_sink
+        self.fail_mode = fail_mode
+
+    def capture_preview(self):
+        # EOS capture_preview flips EVFOutputDevice directly without changing cached viewfinder widget!
+        self.physical_mirror_up = True
+        self.events.append((4, "OLCInfoChanged"))
+        return super().capture_preview()
+
+    def wait_for_event(self, delay_ms: int):
+        self.drain_calls += 1
+        return super().wait_for_event(delay_ms)
+
+    def get_single_config(self, name: str):
+        assert name == "viewfinder"
+        return _FakeToggleWidget(self.cached_vf_val)
+
+    def set_single_config(self, name: str, widget: _FakeToggleWidget):
+        assert name == "viewfinder"
+        # libgphoto2 ignores unchanged widgets!
+        if not widget.changed:
+            return
+        self.cached_vf_val = widget.get_value()
+        self.physical_mirror_up = bool(self.cached_vf_val)
+
+    def capture(self, req):
+        self.capture_attempts += 1
+        if self.fail_mode == "usb_io":
+            if self.log_sink:
+                self.log_sink(0, "libusb1", "usb_bulk_read: I/O problem")
+            err = RuntimeError("[-7] I/O problem")
+            err.code = -7
+            raise err
+        if self.fail_mode == "no_focus":
+            if self.log_sink:
+                self.log_sink(0, "ptp2", "Canon EOS Capture failed to release: Perhaps no focus?")
+            err = RuntimeError("[-7] I/O problem")
+            err.code = -7
+            raise err
+        if self.physical_mirror_up:
+            if self.log_sink:
+                self.log_sink(0, "ptp2", "Canon EOS Capture failed to release: Perhaps mirror up?")
+            err = RuntimeError("[-7] I/O problem")
+            err.code = -7
+            raise err
+        return super().capture(req)
+
+
+def test_eos5d2_liveview_stale_viewfinder_zero_drops_mirror_and_drains_events(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("filmdesk_engine.camera.gphoto.time.sleep", lambda _s: None)
+    gp_ns = NS(
+        GP_CAPTURE_IMAGE=1,
+        GP_FILE_TYPE_NORMAL=1,
+        GP_EVENT_FILE_ADDED=2,
+        GP_EVENT_TIMEOUT=0,
+        GP_WIDGET_TOGGLE=3,
+    )
+    usb = GPhotoCamera(dual_timeout=0.05)
+    fake = FakeEOS5D2QuirkDevice(log_sink=usb._on_gp_log)
+    usb._cam = fake
+    usb._gp = gp_ns
+    usb.info = lambda: {
+        "model": "Canon EOS 5D Mark II",
+        "certified": True,
+        "sensor_width_mm": 36.0,
+        "fields": {
+            "imageformat": {"value": "RAW + L"},
+            "capturetarget": {"value": "Memory card"},
+            "drivemode": {"value": "Single"},
+            "shutterspeed": {"value": "1.3"},
+        },
+        "writable": [],
+        "unavailable": [],
+    }
+
+    # Stream 25 LiveView frames (mirrors 5D2 framing with cached viewfinder stuck at 0)
+    for _ in range(25):
+        jpg = usb.preview_jpeg()
+        assert jpg.startswith(b"\xff\xd8")
+    assert fake.physical_mirror_up is True
+    assert fake.cached_vf_val == 0
+    assert fake.drain_calls >= 2  # Periodic LiveView event drain ran every 12 frames
+
+    pf = usb.preflight_capture()
+    assert fake.physical_mirror_up is False
+    res = usb.capture(tmp_path / "tile_001", preflight_result=pf)
+    assert fake.capture_attempts == 1
+    assert fake.shutter_count == 1
+    assert res.primary_path.is_file() and res.jpeg_path is not None and res.jpeg_path.is_file()
+
+
+def test_prerelease_mirror_up_recovers_once_while_uncertain_io_never_retries(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("filmdesk_engine.camera.gphoto.time.sleep", lambda _s: None)
+    gp_ns = NS(
+        GP_CAPTURE_IMAGE=1,
+        GP_FILE_TYPE_NORMAL=1,
+        GP_EVENT_FILE_ADDED=2,
+        GP_EVENT_TIMEOUT=0,
+        GP_WIDGET_TOGGLE=3,
+    )
+
+    # 1. Pre-release mirror-up rejection (0 shutters fired) -> recovers mirror & captures cleanly
+    usb_ok = GPhotoCamera(dual_timeout=0.05)
+    fake_mirror = FakeEOS5D2QuirkDevice(log_sink=usb_ok._on_gp_log)
+    fake_mirror.physical_mirror_up = True  # Mirror unexpectedly up while _lv_active=False & cached_vf_val=0
+    usb_ok._cam = fake_mirror
+    usb_ok._gp = gp_ns
+    res = usb_ok.capture(tmp_path / "recover_mirror", preflight_result=(True, {}))
+    assert fake_mirror.capture_attempts == 2
+    assert fake_mirror.shutter_count == 1  # Only 1 actual shutter actuation!
+    assert res.primary_path.is_file()
+
+    # 2. Uncertain USB I/O failure -> Iron Rule #1: NEVER retry shutter, and surface C diagnostic
+    usb_io = GPhotoCamera(dual_timeout=0.05)
+    fake_io = FakeEOS5D2QuirkDevice(log_sink=usb_io._on_gp_log, fail_mode="usb_io")
+    usb_io._cam = fake_io
+    usb_io._gp = gp_ns
+    with pytest.raises(RuntimeError) as io_err:
+        usb_io.capture(tmp_path / "usb_drop", preflight_result=(True, {}))
+    assert fake_io.capture_attempts == 1
+    assert fake_io.shutter_count == 0
+    assert "usb_bulk_read" in str(io_err.value)
+
+    # 3. Lens AF focus failure -> NEVER retry shutter, surface explicit MF switch guidance
+    usb_af = GPhotoCamera(dual_timeout=0.05)
+    fake_af = FakeEOS5D2QuirkDevice(log_sink=usb_af._on_gp_log, fail_mode="no_focus")
+    usb_af._cam = fake_af
+    usb_af._gp = gp_ns
+    with pytest.raises(RuntimeError) as af_err:
+        usb_af.capture(tmp_path / "af_reject", preflight_result=(True, {}))
+    assert fake_af.capture_attempts == 1
+    assert "AF/MF" in str(af_err.value)

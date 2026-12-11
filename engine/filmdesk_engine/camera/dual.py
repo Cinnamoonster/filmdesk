@@ -144,12 +144,46 @@ def _download_one(cam, gp, remote, stem_path: Path) -> tuple[str, Path]:
     return ext, out
 
 
+def _classify_gp_capture_logs(c_logs: list[str]) -> str:
+    joined = " | ".join(c_logs)
+    low = joined.casefold()
+    if "perhaps no focus" in low:
+        return " [机身拒绝释放快门：镜头未合焦，请确认镜头筒 AF/MF 开关已拨至 MF]"
+    if "perhaps mirror up" in low:
+        return " [机身拒绝释放快门：反光板未落下，请确认机身「反光镜预升」已关闭]"
+    if "no more memory" in low or "store full" in low:
+        return " [机身存储卡空间不足]"
+    if joined:
+        return f" [底层日志: {joined}]"
+    return ""
+
+
+def is_prerelease_mirror_or_busy(exc: Exception, c_logs: list[str]) -> bool:
+    """Return True ONLY when Canon PTP firmware explicitly rejected release BEFORE actuating shutter."""
+    code = getattr(exc, "code", None)
+    if code == -110:
+        return True
+    if code != -7:
+        return False
+    low = " ".join(c_logs).casefold()
+    return (
+        "perhaps mirror up" in low
+        or "device busy" in low
+        or "devicebusy" in low
+        or "0x2019" in low
+    )
+
+
 def capture_pair(
     cam,
     gp,
     stem_path: Path,
     timeout: float = 15.0,
     on_progress=None,
+    *,
+    gp_log_clear=None,
+    gp_log_getter=None,
+    on_prerelease_recover=None,
 ) -> tuple[Path, Path]:
     """Trigger one shutter and collect matching RAW + JPG from the same folder & file number."""
     stem_path = Path(stem_path)
@@ -168,9 +202,10 @@ def capture_pair(
 
     saved: dict[str, Path] = {}
     stage = "drain_events"
+    prerelease_rejected = False
     try:
         # Drain stale PTP events before triggering a fresh exposure
-        for _ in range(120):
+        for _ in range(250):
             ev_type, _ev_data = cam.wait_for_event(15)
             if ev_type == getattr(gp, "GP_EVENT_TIMEOUT", 0):
                 break
@@ -178,7 +213,29 @@ def capture_pair(
         stage = "capture"
         if on_progress:
             on_progress("快门曝光中")
-        first = cam.capture(gp.GP_CAPTURE_IMAGE)
+        if gp_log_clear is not None:
+            gp_log_clear()
+        try:
+            first = cam.capture(gp.GP_CAPTURE_IMAGE)
+        except Exception as cap_exc:
+            c_logs = gp_log_getter() if gp_log_getter is not None else []
+            if on_prerelease_recover is not None and is_prerelease_mirror_or_busy(cap_exc, c_logs):
+                if on_progress:
+                    on_progress("等待反光板复位后触发快门")
+                on_prerelease_recover()
+                if gp_log_clear is not None:
+                    gp_log_clear()
+                try:
+                    first = cam.capture(gp.GP_CAPTURE_IMAGE)
+                except Exception as retry_exc:
+                    retry_logs = gp_log_getter() if gp_log_getter is not None else []
+                    prerelease_rejected = is_prerelease_mirror_or_busy(retry_exc, retry_logs)
+                    raise
+            else:
+                prerelease_rejected = is_prerelease_mirror_or_busy(cap_exc, c_logs) or any(
+                    "failed to release" in line.casefold() for line in c_logs
+                )
+                raise
         folder, name = str(first.folder), str(first.name)
         remote_stem = Path(name).stem.casefold()
         stage = f"download_first({folder}/{name})"
@@ -221,12 +278,18 @@ def capture_pair(
         raise TimeoutError(f"等待同目录同编号的第二个文件超时（{wait_limit:.0f}s）")
     except Exception as exc:
         code = getattr(exc, "code", None)
+        c_logs = gp_log_getter() if gp_log_getter is not None else []
+        log_hint = _classify_gp_capture_logs(c_logs)
         if isinstance(exc, (ValueError, OSError, TimeoutError)):
-            detail = str(exc)
+            detail = f"{exc}{log_hint}"
         elif code is not None:
-            detail = f"驱动错误 {code} ({exc}) @ {stage}"
+            detail = f"驱动错误 {code} ({exc}) @ {stage}{log_hint}"
         else:
-            detail = f"{type(exc).__name__}: {exc} @ {stage}"
+            detail = f"{type(exc).__name__}: {exc} @ {stage}{log_hint}"
+        if prerelease_rejected and not saved:
+            raise RuntimeError(
+                f"机身在快门释放前拒绝了本次拍摄（未产生曝光）。{detail}。请检查状态后直接重拍本格。"
+            ) from exc
         state = "、".join(sorted(saved.keys())) if saved else "未确认"
         raise RuntimeError(
             f"双文件未收齐。已请求一次快门，本地已保存 {state}。{detail}。"

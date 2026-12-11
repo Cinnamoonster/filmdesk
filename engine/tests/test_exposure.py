@@ -216,3 +216,36 @@ def test_real_5d2_clear_base_calibration_never_oscillates():
     assert rec3 is not None
     assert rec3["recommended_shutter"] in ("1/8", "1/6")
     assert rec3["recommended_shutter"] != "0.3"
+
+
+def test_stale_dark_prior_invalidated_when_backlight_brightens():
+    # Exact sequence from real 5D2 session usb-20261211-183855-9a25:
+    # Shot 1 at 0.3s was taken before light table stabilized (p999 = 12.38%, p92 = 10.7%, clip = 0%).
+    # Shot 2 at 2.5s clipped 97.3% across R/G/B because light table brightness increased significantly.
+    # The stale 0.3s dark prior (which only extrapolates to 103% peak at 2.5s) MUST be invalidated
+    # so we step down immediately (~0.8s / 0.6s) instead of creeping 2.5 -> 2.0 -> 1.6 -> 1.3!
+    stale_priors = [
+        {"shutter": "0.3", "sec": 0.3, "clip_pct": 0.0, "p999": 12.38, "p92": 10.7},
+    ]
+    clipped_2p5 = {
+        "exif_shutter": "2.5",
+        "exif_exposure_sec": 2.5,
+        "exif_iso": 200,
+        "channels": {
+            "R": {"p999": 100.0, "p92": 100.0, "clip_pct": 97.27, "near_pct": 97.8},
+            "G": {"p999": 100.0, "p92": 100.0, "clip_pct": 97.34, "near_pct": 97.9},
+            "B": {"p999": 100.0, "p92": 100.0, "clip_pct": 97.31, "near_pct": 97.8},
+        },
+    }
+    rec = recommend_shutter_from_raw(
+        clipped_2p5,
+        "2.5",
+        EOS_5D2_SHUTTERS,
+        bracket_count=3,
+        bracket_step_ev=2.0,
+        prior_calib_shots=stale_priors,
+    )
+    assert rec is not None
+    assert rec["status"] == "overexposed"
+    assert rec["recommended_shutter"] in ("0.8", "0.6")
+    assert rec["delta_ev"] <= -1.6
