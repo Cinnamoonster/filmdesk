@@ -1,0 +1,153 @@
+"""Native linear, unprofiled 16-bit sensor RGB conversion and trial stitching."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+import rawpy
+import tifffile
+
+from ..config import SUPPORTED_RAW_EXTS
+from .mosaic import stitch_tiff_folder
+
+
+def decode_linear_frame(
+    path: Path,
+    expected_size: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """Decode one full-resolution Bayer RAW into 16-bit linear RGB with unity channel gains."""
+    with rawpy.imread(str(path)) as raw:
+        if raw.raw_pattern is None or raw.raw_pattern.shape != (2, 2):
+            raise ValueError(f"{path.name} 不是原尺寸 2×2 Bayer RAW，无法线性解码。")
+        pix = raw.postprocess(
+            output_bps=16,
+            output_color=rawpy.ColorSpace.raw,
+            demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
+            gamma=(1.0, 1.0),
+            no_auto_bright=True,
+            adjust_maximum_thr=0.0,
+            use_camera_wb=False,
+            use_auto_wb=False,
+            user_wb=[1.0, 1.0, 1.0, 1.0],
+            user_flip=0,
+            half_size=False,
+        )
+
+    h, w = pix.shape[:2]
+    if pix.ndim != 3 or pix.shape[2] != 3 or pix.dtype != np.uint16:
+        raise ValueError(f"{path.name} 解码输出格式异常：{pix.shape} {pix.dtype}")
+
+    # Support 5D2 nominal crop (5616x3744) when decoder includes small sensor margins,
+    # while remaining dynamic for any other camera resolution.
+    if expected_size is not None:
+        tw, th = expected_size
+        if tw <= w <= tw + 96 and th <= h <= th + 96:
+            x0, y0 = (w - tw) // 2, (h - th) // 2
+            return np.ascontiguousarray(pix[y0 : y0 + th, x0 : x0 + tw])
+        if (w, h) != (tw, th):
+            raise ValueError(f"{path.name} 解码尺寸 {w}×{h} 与本组基准 {tw}×{th} 不一致。")
+    elif 5616 <= w <= 5680 and 3744 <= h <= 3808:
+        x0, y0 = (w - 5616) // 2, (h - 3744) // 2
+        return np.ascontiguousarray(pix[y0 : y0 + 3744, x0 : x0 + 5616])
+
+    return np.ascontiguousarray(pix)
+
+
+def process_linear_stitch(
+    folder: str | Path,
+    notify: Callable[[str], None] = print,
+) -> Path:
+    """Decode all RAW tiles in a completed session to linear 16-bit TIFF and stitch them."""
+    src = Path(folder).expanduser().resolve()
+    history = json.loads((src / "shots.json").read_text(encoding="utf-8"))
+    plan = json.loads((src / "plan.json").read_text(encoding="utf-8"))
+    pts = plan.get("points", [])
+    scan_mode = plan.get("scan_mode", "grid")
+
+    if not (2 <= len(history) <= 120):
+        raise ValueError("拼接需要 2–120 张已拍摄原片。")
+    if scan_mode != "free" and len(history) != len(pts):
+        raise ValueError("请先确认固定网格组已经全部拍完。")
+
+    stems = [f"tile_{k + 1:03d}" for k in range(len(history))]
+    raw_files: list[Path] = []
+    for rec, stem in zip(history, stems):
+        fname = rec["file"]
+        f = src / fname
+        if Path(fname).stem != stem or f.suffix.upper() not in SUPPORTED_RAW_EXTS:
+            raise ValueError(f"仅支持对 RAW 原片执行线性试拼，检测到非 RAW 文件：{fname}")
+        if not f.is_file() or f.is_symlink():
+            raise ValueError(f"缺少完整的实拍原片：{fname}")
+        if rec.get("after") not in ("预览一致", "OK"):
+            notify(f"提示：{fname} 在拍后复核中标记为「{rec.get('after')}」，请重点检查接缝。")
+        raw_files.append(f)
+
+    cfg = src / "TileConfiguration.txt"
+    rows = re.findall(r"^(tile_\d{3})\.tif\s*;", cfg.read_text(encoding="utf-8"), re.M)
+    if rows != stems:
+        raise ValueError("TileConfiguration.txt 坐标行与拍摄记录未一一对应。")
+
+    # Check if an existing linear-* subfolder already has all decoded TIFFs without a mosaic.tif
+    reusable_dir: Path | None = None
+    for cand in sorted(src.glob("linear-*"), reverse=True):
+        if not cand.is_dir() or (cand / "mosaic.tif").exists():
+            continue
+        if all((cand / f"{stem}.tif").is_file() for stem in stems):
+            reusable_dir = cand
+            break
+
+    if reusable_dir is not None:
+        notify(f"复用已有线性缓存目录 {reusable_dir.name}，跳过重复 RAW 解码…")
+        out = reusable_dir
+        # Refresh TileConfiguration.txt in case shots were updated
+        with tifffile.TiffFile(out / f"{stems[0]}.tif") as f0:
+            th, tw = f0.pages[0].shape[:2]
+        px_per_mm = tw / float(plan["mm"])
+        lines = [f"# FilmDesk Linear | unrotated {tw} by {th} pixels", "dim = 2", ""]
+        for k, rec in enumerate(history):
+            x_mm, y_mm = rec["pos"]
+            lines.append(f"tile_{k + 1:03d}.tif; ; ({x_mm * px_per_mm:.2f}, {y_mm * px_per_mm:.2f})")
+        (out / "TileConfiguration.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        notify(f"{out.name} · 正在配准与融合 16-bit 拼接图…")
+        return stitch_tiff_folder(out, notify=notify)
+
+    # Probe first frame to obtain dynamic target size & disk space requirement.
+    notify("正在解析首张 RAW 尺寸与空间需求…")
+    first_pic = decode_linear_frame(raw_files[0])
+    th, tw = first_pic.shape[:2]
+    need = tw * th * 6 * len(stems) + 250_000_000
+    if shutil.disk_usage(src).free < need:
+        raise OSError(f"中间 TIFF 与结果预计需要约 {need / 1e9:.1f} GB 可用空间，请先清理磁盘。")
+
+    out = Path(tempfile.mkdtemp(prefix="linear-", dir=src))
+    # Rewrite TileConfiguration.txt in linear subfolder using exact decoded width so initial guesses match.
+    px_per_mm = tw / float(plan["mm"])
+    lines = [f"# FilmDesk Linear | unrotated {tw} by {th} pixels", "dim = 2", ""]
+    for k, rec in enumerate(history):
+        x_mm, y_mm = rec["pos"]
+        lines.append(f"tile_{k + 1:03d}.tif; ; ({x_mm * px_per_mm:.2f}, {y_mm * px_per_mm:.2f})")
+    (out / "TileConfiguration.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (out / "README-LINEAR.txt").write_text(
+        "未反相。相机原生空间，等增益 [1,1,1,1]，线性 16 位 RGB，无 ICC。\n"
+        "普通看图软件打开偏暗属正常现象，仅用于检查接缝与无损进入后期流程。\n",
+        encoding="utf-8",
+    )
+
+    for idx, (stem, raw_path) in enumerate(zip(stems, raw_files), 1):
+        notify(f"{out.name} · 线性解码 {idx} / {len(stems)}")
+        pic = first_pic if idx == 1 else decode_linear_frame(raw_path, expected_size=(tw, th))
+        tmp = out / f"{stem}.part"
+        tifffile.imwrite(tmp, pic, photometric="rgb", planarconfig="contig", metadata=None)
+        os.replace(tmp, out / f"{stem}.tif")
+        if idx == 1:
+            first_pic = None  # release memory immediately
+        del pic
+
+    notify(f"{out.name} · 正在配准与融合 16-bit 拼接图…")
+    return stitch_tiff_folder(out, notify=notify)

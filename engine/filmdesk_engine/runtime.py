@@ -1,0 +1,1650 @@
+"""Single-owner camera capture runtime with safety guardrails and resumable sessions."""
+from __future__ import annotations
+
+import base64
+import json
+import math
+import queue
+import shutil
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import cv2 as cv
+import numpy as np
+
+from .camera.base import CameraBackend
+from .camera.demo import DemoCamera
+from .camera.gphoto import GPhotoCamera, list_usb_cameras
+from .camera.shutter import parse_shutter_seconds
+from .color import (
+    FILM_STOCK_PRESETS,
+    detect_darktable,
+    export_xdr_pq_png,
+    generate_quick_negative_preview,
+    grade_with_darktable_preset,
+    open_in_darktable,
+)
+from .color.xdr import _validate_luminance
+from .config import TOLERANCE_PRESETS, VisionThresholds, default_workspace_dir, lookup_profile
+from .session import (
+    delete_session_to_trash,
+    inspect_session,
+    list_sessions,
+    load_session_for_resume,
+    make_stamp,
+    sanitize_label,
+    write_json_atomic,
+    write_tile_configuration,
+)
+from .stitch import process_linear_stitch, stitch_tiff_folder, process_hdr_stitch
+from .vision import (
+    CoverageMap,
+    StillnessDetector,
+    analyze_jpeg,
+    analyze_live_exposure,
+    build_plan,
+    detect_perforations,
+    extract_features,
+    focus_scores,
+    match_features,
+    raw_channel_stats,
+    recommend_shutter_from_raw,
+    to_tracking_gray,
+)
+
+
+def encode_thumb_b64(bgr: np.ndarray, max_w: int = 240) -> str:
+    h, w = bgr.shape[:2]
+    if w > max_w:
+        bgr = cv.resize(bgr, (max_w, max(1, round(max_w * h / w))), interpolation=cv.INTER_AREA)
+    ok, buf = cv.imencode(".jpg", bgr, [cv.IMWRITE_JPEG_QUALITY, 74])
+    if not ok:
+        return ""
+    return base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def encode_preview_jpg(bgr: np.ndarray, quality: int = 84) -> bytes:
+    ok, buf = cv.imencode(".jpg", bgr, [cv.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise RuntimeError("预览 JPEG 编码失败")
+    return buf.tobytes()
+
+
+def decode_preview_bgr(data: bytes) -> np.ndarray:
+    arr = np.frombuffer(data, dtype=np.uint8)
+    bgr = cv.imdecode(arr, cv.IMREAD_COLOR)
+    if bgr is None:
+        raise RuntimeError("USB 预览并非可解码的 JPEG")
+    return bgr
+
+
+class FilmDeskEngine:
+    """Core state machine running in one dedicated worker thread."""
+
+    def __init__(
+        self,
+        workspace: Path | None = None,
+        initial_mode: str = "demo",
+        auto_usb: bool = False,
+        default_scan_mode: str = "grid",
+        bracket_count: int = 1,
+        bracket_step_ev: float = 2.0,
+    ):
+        self.workspace: Path = (workspace or default_workspace_dir()).expanduser().resolve()
+        self.workspace.mkdir(parents=True, exist_ok=True)
+
+        self.tolerance_preset = "comfort"
+        self.thresholds = VisionThresholds()
+        self.scan_mode: str = default_scan_mode if default_scan_mode in ("free", "grid") else "grid"
+        self.demo = DemoCamera()
+        self.cam: CameraBackend | None = None
+        self.mode: str = initial_mode if initial_mode in ("idle", "demo") else "idle"
+
+        self.done = False
+        self.joining = False
+        self.stitch_progress = ""
+        self.last_mosaic_path: str = ""
+        self.last_hdr_mosaic: str = ""
+        self.last_xdr_png: str = ""
+        self.last_xdr_avif: str = ""
+        self.bracket_count, self.bracket_step_ev = self._validate_brackets(bracket_count, bracket_step_ev)
+        self.last_preview_path: str = ""
+        self.last_graded_path: str = ""
+        self.last_dmin_rgb: list[float] | None = None
+        self.darktable_preset: str = "auto_color"
+        self.auto_grade_darktable: bool = True
+        self.auto_open_darktable: bool = False
+        self.q: queue.Queue[dict[str, Any]] = queue.Queue(16)
+
+        self.disabled = threading.Event()
+        self.disabled.set()
+        self.heartbeat = time.monotonic()
+
+        self.lock = threading.Lock()
+        # The camera loop owns capture/session mutations; HTTP export claims its
+        # processing state under the same lock before doing work off-thread.
+        self.operation_lock = threading.Lock()
+        self.latest_frame_jpg: bytes = b""
+        self.latest_frame_seq: int = 0
+        self.packet: dict[str, Any] = {}
+
+        self.meta: dict[str, Any] = self.demo.info() if self.mode == "demo" else {}
+        self.session_name: str = ""
+        self.out: Path | None = None
+        self.plan: dict[str, Any] = {}
+        self.pitch: float = 4.75
+        self.hold: float = 1.2
+        self.history: list[dict[str, Any]] = []
+        self.calib: dict[str, Any] | None = None
+        self.stats: dict[str, Any] = {}
+        self.jpeg: dict[str, Any] | None = None
+        self.lastfile: str = ""
+        self.note: str = (
+            "演示模式已就绪。第一张请手动确认。"
+            if self.mode == "demo"
+            else "等待连接 USB 相机。请确认 5D2 已开机、M 档并直连 USB。"
+        )
+
+        self.ref = None
+        self.refpos: tuple[float, float] = (0.0, 0.0)
+        self.rot: float = 0.0
+        self.scale: float = 1.0
+        self.tile_anchors: list[tuple[Any, tuple[float, float], float, float]] = []
+        self.tile_thumbs: list[str] = []
+        self.coverage_map: CoverageMap | None = None
+        self.last_coverage: dict[str, Any] | None = None
+        self.auto: bool = False
+        self.blind: bool = False
+        self.pending: str | bool = False
+
+        self.still = StillnessDetector(self.thresholds)
+        self.streak: int = 0
+        self.around: float = 0.0
+        self.prev_gray: np.ndarray | None = None
+        self.viewshape: tuple[int, ...] | None = None
+        self.last_change: float = 0.0
+        self.last_time: float | None = None
+        self.fps: float = 0.0
+
+        self.reset_session("135", 18.0, 4.75, 1.2, scan_mode=self.scan_mode)
+        if auto_usb:
+            self._try_auto_connect_usb()
+        self.publish(reason="未连接相机" if self.mode == "idle" else "正在初始化…")
+
+    def _try_auto_connect_usb(self) -> None:
+        """Attempt non-fatal USB camera auto-connect on desktop startup."""
+        devices = list_usb_cameras()
+        if not devices:
+            self.mode = "idle"
+            self.meta = {}
+            self.note = "未检测到 USB 相机。请开启相机电源并直连 USB 后点击「连接 USB 相机」。"
+            return
+        try:
+            self.handle_command({"cmd": "usb", "port": devices[0].port})
+        except Exception as exc:
+            self.mode = "idle"
+            self.meta = {}
+            self.note = f"检测到 {devices[0].model}，自动连接失败：{exc}"
+
+    @property
+    def sensor_width_mm(self) -> float:
+        return float(self.meta.get("sensor_width_mm") or 36.0)
+
+    def _nominal_raw_dims(self) -> tuple[int, int]:
+        prof = lookup_profile(self.meta.get("model"))
+        w = prof.nominal_raw_width or 5616
+        h = prof.nominal_raw_height or 3744
+        return w, h
+
+    @staticmethod
+    def _validate_brackets(count: int, step: float) -> tuple[int, float]:
+        if isinstance(count, bool) or count not in (1, 3, 5):
+            raise ValueError("包围张数仅支持 1、3、5。")
+        step = float(step)
+        if not math.isfinite(step) or not 0.5 <= step <= 3.5:
+            raise ValueError("包围步长需在 0.5 到 3.5 EV 之间。")
+        return int(count), step
+
+    def reset_session(
+        self,
+        fmt: str,
+        width: float,
+        pitch: float,
+        hold: float,
+        name: str = "",
+        custom_film_w: float | None = None,
+        custom_film_h: float | None = None,
+        scan_mode: str | None = None,
+    ) -> None:
+        if scan_mode in ("free", "grid"):
+            self.scan_mode = scan_mode
+        self.plan = build_plan(
+            fmt,
+            width,
+            custom_film_w=custom_film_w,
+            custom_film_h=custom_film_h,
+        )
+        self.plan["scan_mode"] = self.scan_mode
+        self.coverage_map = CoverageMap(
+            film_w=self.plan["film_w"],
+            film_h=self.plan["film_h"],
+            pad_x=self.plan["pad"],
+            pad_y=self.plan["ym"],
+            fov_w=self.plan["mm"],
+            fov_h=self.plan["height_mm"],
+        )
+        self.pitch = pitch if pitch in (4.74, 4.75) else 4.75
+        self.hold = max(0.8, min(5.0, float(hold)))
+        self.session_name = name.strip()
+        self.history = []
+        self.tile_anchors = []
+        self.tile_thumbs = []
+        self.last_coverage = self.coverage_map.analyze([])
+        self.ref = None
+        self.refpos = (0.0, 0.0)
+        self.rot = 0.0
+        self.scale = 1.0
+        self.auto = False
+        self.still.clear()
+        self.last_time = None
+        self.streak = 0
+        self.around = 0.0
+        self.blind = False
+        self.out = None
+        self.lastfile = ""
+        self.last_mosaic_path = ""
+        self.last_hdr_mosaic = ""
+        self.last_xdr_png = ""
+        self.last_xdr_avif = ""
+        self.last_preview_path = ""
+        self.last_dmin_rgb = None
+        self.stats = {}
+        self.calib_shots: list[dict[str, Any]] = []
+        self.calib = None
+        self.jpeg = None
+        self.pending = False
+        self.prev_gray = None
+        self.viewshape = None
+        self.last_change = 0.0
+        self.fps = 0.0
+        self.disabled.set()
+        if self.mode == "demo":
+            self.demo.x = 0.0
+            self.demo.y = 0.0
+            self.demo.holes = False
+
+    def ensure_session_dir(self) -> Path:
+        if self.out is None or not self.out.is_dir():
+            if self.out is None:
+                slug = sanitize_label(self.session_name)
+                folder_name = f"{self.mode}-{make_stamp()}" + (f"-{slug}" if slug else "")
+                self.out = self.workspace / folder_name
+            self.out.mkdir(parents=True, exist_ok=True)
+            if self.mode == "usb":
+                write_json_atomic(self.out / "camera.json", self.meta)
+            write_json_atomic(self.out / "plan.json", self.plan)
+            write_json_atomic(
+                self.out / "session.json",
+                {
+                    "name": self.session_name or self.out.name,
+                    "mode": self.mode,
+                    "scan_mode": self.scan_mode,
+                    "pitch": self.pitch,
+                    "hold": self.hold,
+                    "bracket_count": self.bracket_count,
+                    "bracket_step_ev": self.bracket_step_ev,
+                    "coverage_complete": bool(self.last_coverage and self.last_coverage.get("complete")),
+                    "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "camera_model": self.meta.get("model", ""),
+                },
+            )
+        return self.out
+
+    def target(self) -> list[float] | None:
+        if self.scan_mode == "free":
+            # In free mode we allow capturing up to 120 tiles (or until user finishes)
+            if len(self.history) >= 120:
+                return None
+            if not self.history:
+                return [0.0, 0.0]
+            if self.last_coverage and self.last_coverage.get("next_aim"):
+                return list(self.last_coverage["next_aim"])
+            return [0.0, 0.0]
+        i = len(self.history)
+        pts = self.plan.get("points", [])
+        return pts[i] if i < len(pts) else None
+
+    def disarm(self, note: str | None = None) -> None:
+        self.disabled.set()
+        self.auto = False
+        self.streak = 0
+        self.still.clear()
+        if note:
+            self.note = note
+
+    def close_camera(self) -> None:
+        if self.cam is not None:
+            try:
+                self.cam.close()
+            finally:
+                self.cam = None
+
+    def save_logs(self) -> None:
+        if self.out is None:
+            return
+        write_json_atomic(self.out / "shots.json", self.history)
+        nw, nh = self._nominal_raw_dims()
+        write_tile_configuration(self.out, self.history, self.plan["mm"], nw, nh)
+        meta_path = self.out / "session.json"
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+            meta["scan_mode"] = self.scan_mode
+            meta["bracket_count"] = self.bracket_count
+            meta["bracket_step_ev"] = self.bracket_step_ev
+            meta["coverage_complete"] = bool(self.last_coverage and self.last_coverage.get("complete"))
+            write_json_atomic(meta_path, meta)
+
+    def publish(self, frame_jpg: bytes | None = None, **extra: Any) -> None:
+        state_name = self._derive_state_name(extra.get("busy", False), extra.get("near", False))
+        pkt = {
+            "mode": self.mode,
+            "scan_mode": self.scan_mode,
+            "state": state_name,
+            "plan": self.plan,
+            "coverage": self.last_coverage,
+            "pitch": self.pitch,
+            "hold": self.hold,
+            "bracket_count": self.bracket_count,
+            "bracket_step_ev": self.bracket_step_ev,
+            "index": len(self.history),
+            "history": [
+                {
+                    "file": h["file"],
+                    "pos": h["pos"],
+                    "target": h.get("target"),
+                    "method": h.get("method"),
+                    "after": h.get("after"),
+                    "rotation": round(float(h.get("rotation", 0.0)), 3),
+                    "scale": round(float(h.get("scale", 1.0)), 4),
+                    "jpeg": h.get("jpeg"),
+                    "brackets": h.get("brackets", []),
+                    "thumb": self.tile_thumbs[i] if i < len(self.tile_thumbs) else "",
+                }
+                for i, h in enumerate(self.history)
+            ],
+            "auto": self.auto,
+            "blind": self.blind,
+            "note": self.note,
+            "last": self.lastfile,
+            "session_id": self.out.name if self.out else None,
+            "session_name": self.session_name,
+            "where": str(self.out or self.workspace),
+            "workspace": str(self.workspace),
+            "fps": round(self.fps, 1),
+            "model": self.meta,
+            "cal": self.calib,
+            "stats": self.stats,
+            "jpeg": self.jpeg,
+            "joining": self.joining,
+            "stitch_progress": self.stitch_progress,
+            "last_mosaic": self.last_mosaic_path,
+            "last_hdr_mosaic": self.last_hdr_mosaic,
+            "last_xdr_png": self.last_xdr_png,
+            "last_xdr_avif": self.last_xdr_avif,
+            "last_preview": self.last_preview_path,
+            "last_graded": self.last_graded_path,
+            "last_dmin_rgb": self.last_dmin_rgb,
+            "darktable_preset": self.darktable_preset,
+            "auto_grade_darktable": self.auto_grade_darktable,
+            "auto_open_darktable": self.auto_open_darktable,
+            "tolerance_preset": self.tolerance_preset,
+            "thresholds": self.thresholds.to_dict(),
+            **extra,
+        }
+        with self.lock:
+            if frame_jpg is not None:
+                self.latest_frame_jpg = frame_jpg
+                self.latest_frame_seq += 1
+            pkt["frame_seq"] = self.latest_frame_seq
+            self.packet = pkt
+
+    def _derive_state_name(self, busy: bool, near: bool) -> str:
+        if self.mode == "idle":
+            return "IDLE"
+        if self.joining:
+            return "STITCHING"
+        if busy:
+            return "CAPTURING"
+        if not self.target():
+            return "COMPLETED"
+        if self.blind:
+            return "PAUSED_REVIEW"
+        if not self.history:
+            return "READY_FIRST"
+        if near:
+            return "HOLDING"
+        return "TRACKING"
+
+    def get_packet(self) -> dict[str, Any]:
+        with self.lock:
+            return dict(self.packet)
+
+    def get_frame_jpg(self) -> tuple[int, bytes]:
+        with self.lock:
+            return self.latest_frame_seq, self.latest_frame_jpg
+
+    def resume_session(self, folder: Path) -> None:
+        if self.joining:
+            raise ValueError("拼接进行中，请稍等。")
+        self.disarm()
+        loaded = load_session_for_resume(folder)
+        bracket_settings = self._validate_brackets(
+            loaded['meta'].get('bracket_count', 1), loaded['meta'].get('bracket_step_ev', 2.0))
+        summary = loaded["summary"]
+        is_view_only = summary.status in ("completed", "stitched")
+        if summary.mode == "usb" and self.mode != "usb" and not is_view_only:
+            raise ValueError("该拍摄组为 USB 实拍组，请先连接相机后再续拍（已完成的组可离线查看和调色）。")
+
+        self.out = folder.resolve()
+        self.plan = loaded["plan"]
+        self.history = loaded["history"]
+        meta = loaded["meta"]
+        self.bracket_count, self.bracket_step_ev = bracket_settings
+        self.scan_mode = str(meta.get("scan_mode") or self.plan.get("scan_mode") or "grid")
+        self.plan["scan_mode"] = self.scan_mode
+        self.coverage_map = CoverageMap(
+            film_w=float(self.plan.get("film_w", 36.0)),
+            film_h=float(self.plan.get("film_h", 24.0)),
+            pad_x=float(self.plan.get("pad", 1.0)),
+            pad_y=float(self.plan.get("ym", 1.0)),
+            fov_w=float(self.plan.get("mm", 18.0)),
+            fov_h=float(self.plan.get("height_mm", float(self.plan.get("mm", 18.0)) / 1.5)),
+        )
+        self.session_name = meta.get("name", folder.name)
+        self.pitch = float(meta.get("pitch", 4.75))
+        self.hold = float(meta.get("hold", 1.2))
+        self.calib = None
+        self.stats = {}
+        self.pending = False
+        self.prev_gray = None
+        self.viewshape = None
+        self.blind = False
+        self.lastfile = self.history[-1]["file"] if self.history else ""
+        self.jpeg = self.history[-1].get("jpeg") if self.history else None
+
+        self._rebuild_anchors_and_coverage()
+        if self.history:
+            if self.mode == "demo":
+                self.demo.x, self.demo.y = self.refpos
+                self.demo.holes = False
+            pct = self.last_coverage["coverage_pct"] if self.last_coverage else 0.0
+            self.note = (
+                f"已恢复自由拼图组（已拍 {len(self.history)} 张，覆盖 {pct:.1f}%）。请移回已拍重叠区继续。"
+                if self.scan_mode == "free"
+                else f"已恢复拍摄组（已完成 {len(self.history)}/{len(self.plan['points'])} 张）。请移回上一格重叠区继续。"
+            )
+        else:
+            self.note = "已恢复空白拍摄组。对准左上角后手动拍第一张。"
+
+    def _rebuild_anchors_and_coverage(self) -> None:
+        self.tile_anchors = []
+        self.tile_thumbs = []
+        self.ref = None
+        self.refpos = (0.0, 0.0)
+        self.rot = 0.0
+        self.scale = 1.0
+        self.last_hdr_mosaic = ""
+        self.last_xdr_png = ""
+        self.last_xdr_avif = ""
+        if self.out is not None:
+            hdrs = sorted(self.out.glob('hdr-*/mosaic_hdr_linear.tif'),
+                          key=lambda p: p.stat().st_mtime, reverse=True)
+            if hdrs:
+                self.last_hdr_mosaic = str(hdrs[0])
+                for suffix, field in (('png', 'last_xdr_png'), ('avif', 'last_xdr_avif')):
+                    path = hdrs[0].with_name(f'mosaic_xdr_pq.{suffix}')
+                    if path.is_file():
+                        setattr(self, field, str(path))
+            mosaics = sorted(
+                [p for p in [self.out / "mosaic.tif", *self.out.glob("linear-*/mosaic.tif")] if p.is_file()],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            self.last_mosaic_path = str(mosaics[0]) if mosaics else ""
+            all_masters = sorted(
+                [*hdrs, *mosaics],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if all_masters:
+                master = all_masters[0]
+                graded_tifs = sorted(
+                    master.parent.glob("graded_*.tif"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                self.last_graded_path = str(graded_tifs[0]) if graded_tifs else ""
+                graded_prevs = sorted(
+                    master.parent.glob("graded_*_preview.jpg"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                prev_jpg = graded_prevs[0] if graded_prevs else master.with_name("preview_positive.jpg")
+                self.last_preview_path = str(prev_jpg) if prev_jpg.is_file() else ""
+            else:
+                self.last_graded_path = ""
+                self.last_preview_path = ""
+            for rec in self.history:
+                anchor_path = self.out / rec["anchor"]
+                gray = np.load(anchor_path, allow_pickle=False)
+                feat = extract_features(gray)
+                pos = (float(rec["pos"][0]), float(rec["pos"][1]))
+                rot = float(rec.get("rotation", 0.0))
+                scale = float(rec.get("scale", 1.0))
+                self.tile_anchors.append((feat, pos, rot, scale))
+                # Prefer sidecar JPG thumb if present, fallback to grayscale anchor
+                jpg_side = (self.out / rec["file"]).with_suffix(".JPG")
+                thumb_bgr = cv.imread(str(jpg_side)) if jpg_side.is_file() else cv.cvtColor(gray, cv.COLOR_GRAY2BGR)
+                self.tile_thumbs.append(encode_thumb_b64(thumb_bgr) if thumb_bgr is not None else "")
+        if self.tile_anchors:
+            self.ref, self.refpos, self.rot, self.scale = self.tile_anchors[-1]
+        if self.coverage_map is not None:
+            positions = [(float(h["pos"][0]), float(h["pos"][1])) for h in self.history]
+            self.last_coverage = self.coverage_map.analyze(positions)
+
+    def _match_any_anchor(self, cur_feat) -> dict[str, Any] | None:
+        """Match current frame against active reference first, then fall back across all captured tiles."""
+        th = self.thresholds
+        if self.ref is not None:
+            m = match_features(self.ref, cur_feat, thresholds=th)
+            if m is not None:
+                return m
+        # Relocalize against any previously captured tile (newest first)
+        for feat, pos, rot, scale in reversed(self.tile_anchors):
+            if feat is self.ref:
+                continue
+            m = match_features(feat, cur_feat, thresholds=th)
+            if m is not None:
+                self.ref = feat
+                self.refpos = pos
+                self.rot = rot
+                self.scale = scale
+                return m
+        return None
+
+    def _run_stitch_async(self, kind: str, folder: Path, peak_nits: float = 1000.0) -> None:
+        def worker() -> None:
+            try:
+                def on_progress(msg: str) -> None:
+                    self.stitch_progress = msg
+                    self.note = msg
+
+                if kind == "hdr_stitch":
+                    result = process_hdr_stitch(folder, notify=on_progress, peak_nits=peak_nits)
+                    self.last_hdr_mosaic = result['hdr_mosaic']
+                    self.last_xdr_png = result['xdr_png']
+                    self.last_xdr_avif = result['xdr_avif']
+                    out_file = Path(result['hdr_mosaic'])
+                    if not out_file.is_file():
+                        self.note = self.stitch_progress = "32-bit HDR 拼接及 Rec.2020 PQ 输出完成。"
+                        return
+                    rel = out_file.relative_to(folder) if folder in out_file.parents else Path(out_file.name)
+                elif kind == "linear":
+                    out_file = process_linear_stitch(folder, notify=on_progress)
+                    rel = out_file.relative_to(folder)
+                    self.last_mosaic_path = str(out_file)
+                else:
+                    out_file = stitch_tiff_folder(folder, notify=on_progress)
+                    rel = out_file.relative_to(folder)
+                    self.last_mosaic_path = str(out_file)
+                dt_info = detect_darktable()
+                graded_ok = False
+                if self.auto_grade_darktable and dt_info.get("cli"):
+                    preset_label = FILM_STOCK_PRESETS.get(self.darktable_preset, {}).get("short_label", self.darktable_preset)
+                    self.stitch_progress = f"已完成 {rel}，正在用 Darktable（{preset_label}）全自动去色罩出片…"
+                    self.note = self.stitch_progress
+                    self.publish()
+                    try:
+                        grade_res = grade_with_darktable_preset(
+                            out_file,
+                            preset_id=self.darktable_preset,
+                            output_format="tiff16",
+                        )
+                        self.last_graded_path = grade_res["output"]
+                        self.last_preview_path = grade_res["preview_path"]
+                        self.last_dmin_rgb = grade_res["dmin_rgb"]
+                        graded_ok = True
+                        self.stitch_progress = f"已完成：{rel} · Darktable（{preset_label}）16-bit 去色罩成片已就绪"
+                        self.note = self.stitch_progress
+                    except Exception as dt_err:
+                        self.stitch_progress = f"已完成 {rel}（Darktable 自动出片跳过：{dt_err}），生成快速预览…"
+                if not graded_ok:
+                    self.stitch_progress = f"已完成 {rel}，正在生成去橙罩正片预览…"
+                    try:
+                        prev_info = generate_quick_negative_preview(out_file)
+                        self.last_preview_path = prev_info["preview_path"]
+                        self.last_dmin_rgb = prev_info["dmin_rgb"]
+                    except Exception:
+                        self.last_preview_path = ""
+                    self.stitch_progress = f"已完成：{rel}"
+                    self.note = f"拼接完成：{rel}（可一键选择胶卷预设全自动去色罩）"
+                if self.auto_open_darktable and dt_info.get("gui"):
+                    try:
+                        open_in_darktable(out_file)
+                        self.stitch_progress = f"已完成：{rel}（已自动在 Darktable 打开）"
+                        self.note = f"拼接完成并已送入 Darktable：{rel}"
+                    except Exception as dt_exc:
+                        self.stitch_progress = f"已完成：{rel}（Darktable 打开失败：{dt_exc}）"
+                        self.note = f"拼接完成：{rel}"
+            except Exception as exc:
+                self.stitch_progress = f"未完成：{exc}"
+                self.note = f"拼接未完成 · {exc}"
+            finally:
+                self.joining = False
+                self.publish()
+
+        with self.lock:
+            if self.joining:
+                raise ValueError("已有拼接或 XDR 导出正在运行。")
+            self.joining = True
+        self.disarm()
+        self.pending = False
+        self.stitch_progress = "正在初始化拼接任务…"
+        self.note = "正在后台拼接，请勿关闭程序。"
+        threading.Thread(target=worker, daemon=False).start()
+
+    def export_current_xdr(
+        self,
+        peak_nits: float = 1000.0,
+        negative: bool = True,
+        mosaic_path: str | None = None,
+    ) -> dict:
+        """Serialize HTTP re-exports with stitching and session changes."""
+        _validate_luminance(peak_nits)
+        if not self.operation_lock.acquire(blocking=False):
+            raise RuntimeError("相机正在执行操作，请稍等。")
+        try:
+            with self.lock:
+                if self.joining or self.packet.get('busy'):
+                    raise RuntimeError("当前正在拍摄、拼接或导出，请稍等。")
+                target = mosaic_path or self.last_hdr_mosaic or self.last_mosaic_path
+                if not target:
+                    raise ValueError("当前没有可导出的线性拼接 TIFF。")
+                self.joining = True
+            self.disarm()
+            self.pending = False
+        finally:
+            self.operation_lock.release()
+        try:
+            result = export_xdr_pq_png(target, peak_nits=peak_nits, negative=negative)
+            self.last_xdr_png, self.last_xdr_avif = result['xdr_png'], result['xdr_avif']
+            return result
+        finally:
+            self.joining = False
+            self.publish()
+
+    def grade_current_with_darktable(
+        self,
+        preset_id: str = "auto_color",
+        output_format: str = "tiff16",
+        mosaic_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Serialize headless Darktable negadoctor preset grading with stitching/capture."""
+        if preset_id not in FILM_STOCK_PRESETS:
+            raise ValueError(f"不支持的胶卷预设：{preset_id}")
+        if not self.operation_lock.acquire(blocking=False):
+            raise RuntimeError("相机正在执行操作，请稍等。")
+        try:
+            with self.lock:
+                if self.joining or self.packet.get("busy"):
+                    raise RuntimeError("当前正在拍摄、拼接或导出，请稍等。")
+                target = mosaic_path or self.last_hdr_mosaic or self.last_mosaic_path
+                if not target:
+                    raise ValueError("当前没有可去色罩的线性拼接 TIFF，请先完成拼接。")
+                self.joining = True
+            self.disarm()
+            self.pending = False
+            self.darktable_preset = preset_id
+            label = FILM_STOCK_PRESETS[preset_id]["short_label"]
+            self.stitch_progress = f"正在使用 Darktable（{label}）全自动去色罩出片…"
+            self.note = self.stitch_progress
+            self.publish()
+        finally:
+            self.operation_lock.release()
+        try:
+            res = grade_with_darktable_preset(target, preset_id=preset_id, output_format=output_format)
+            self.last_graded_path = res["output"]
+            self.last_preview_path = res["preview_path"]
+            self.last_dmin_rgb = res["dmin_rgb"]
+            self.stitch_progress = f"Darktable 去色罩完成（{label}）：{Path(res['output']).name}"
+            self.note = self.stitch_progress
+            return res
+        except Exception as exc:
+            self.stitch_progress = f"Darktable 去色罩失败：{exc}"
+            self.note = self.stitch_progress
+            raise
+        finally:
+            self.joining = False
+            self.publish()
+
+    def handle_command(self, cmd: dict[str, Any]) -> None:
+        action = cmd["cmd"]
+        if self.joining and action not in ('halt', 'shutdown'):
+            raise ValueError("拼接或 XDR 导出进行中，请稍等。")
+
+        if action == "halt":
+            self.disarm("自动快门已暂停，可继续手动拍摄。")
+            return
+        if action == "shutdown":
+            self.disarm()
+            self.done = True
+            return
+        if action == "set_workspace":
+            if self.joining:
+                raise ValueError("拼接进行中，暂不可切换工作目录。")
+            new_ws = Path(cmd["path"]).expanduser().resolve()
+            new_ws.mkdir(parents=True, exist_ok=True)
+            self.workspace = new_ws
+            self.note = f"已切换工作目录至 {self.workspace}"
+            return
+        if action == "set_thresholds":
+            updated = {**self.thresholds.to_dict(), **(cmd.get("thresholds") or {})}
+            self.thresholds = VisionThresholds.from_dict(updated)
+            self.still.thresholds = self.thresholds
+            self.tolerance_preset = "custom"
+            self.note = "已更新自定义视觉与验收门限参数。"
+            return
+        if action == "set_preset":
+            preset = str(cmd.get("preset", "comfort"))
+            if preset not in TOLERANCE_PRESETS:
+                raise ValueError(f"不支持的容错预设：{preset}")
+            self.tolerance_preset = preset
+            self.thresholds = VisionThresholds.from_dict(TOLERANCE_PRESETS[preset])
+            self.still.thresholds = self.thresholds
+            labels = {"strict": "精密导轨 (±0.35 mm)", "comfort": "手推舒适 (±0.90 mm)", "loose": "宽松自由 (±1.60 mm)"}
+            self.note = f"已切换容错模式：{labels[preset]}。"
+            return
+        if action == "set_auto_darktable":
+            self.auto_open_darktable = bool(cmd.get("enabled", False))
+            self.note = "已开启拼接后自动在 Darktable 打开。" if self.auto_open_darktable else "已关闭自动打开 Darktable。"
+            return
+        if action == "set_auto_grade_darktable":
+            self.auto_grade_darktable = bool(cmd.get("enabled", True))
+            self.note = (
+                "已开启拼接完成后全自动 Darktable 去色罩出片。"
+                if self.auto_grade_darktable
+                else "已关闭拼接后自动去色罩出片（仍可随时手动一键出片）。"
+            )
+            return
+        if action == "set_darktable_preset":
+            pid = str(cmd.get("preset_id", "auto_color"))
+            if pid not in FILM_STOCK_PRESETS:
+                raise ValueError(f"不支持的胶卷预设：{pid}")
+            self.darktable_preset = pid
+            self.note = f"已选择胶卷去色罩预设：{FILM_STOCK_PRESETS[pid]['label']}。"
+            return
+        if action == "set_brackets":
+            if self.history:
+                raise ValueError("第一张拍下后已锁定本组包围曝光档位，请另起新组后再调整。")
+            if self.joining:
+                raise ValueError("拼接进行中，请稍等。")
+            self.bracket_count, self.bracket_step_ev = self._validate_brackets(
+                cmd.get("bracket_count", self.bracket_count),
+                cmd.get("bracket_step_ev", self.bracket_step_ev),
+            )
+            if self.out and (self.out / "session.json").is_file():
+                try:
+                    sess = json.loads((self.out / "session.json").read_text(encoding="utf-8"))
+                    sess["bracket_count"] = self.bracket_count
+                    sess["bracket_step_ev"] = self.bracket_step_ev
+                    write_json_atomic(self.out / "session.json", sess)
+                except Exception:
+                    pass
+            rec = self._refresh_exposure_recommendation()
+            label = "单张快门" if self.bracket_count == 1 else f"HDR {self.bracket_count}×±{self.bracket_step_ev:g} EV"
+            self.note = rec["message"] if rec else f"已切换曝光模式：{label}。"
+            return
+        if action == "resume":
+            target_dir = Path(cmd["path"]).expanduser().resolve()
+            self.resume_session(target_dir)
+            return
+        if action in ("join", "linear", "hdr_stitch"):
+            if self.joining:
+                raise ValueError("已有拼接任务正在运行，请稍等。")
+            folder = Path(cmd["path"]).expanduser().resolve() if cmd.get("path") else self.out
+            if folder is None or not folder.is_dir():
+                raise ValueError("请先完成实拍或选择有效的拍摄组目录。")
+            peak_nits = float(cmd.get('peak_nits', 1000.0))
+            if action == 'hdr_stitch':
+                _validate_luminance(peak_nits)
+            if action in ("linear", "hdr_stitch"):
+                summary = inspect_session(folder)
+                source_plan = json.loads((folder / 'plan.json').read_text(encoding='utf-8'))
+                ready_for_stitch = summary is not None and summary.has_raw and (
+                    (source_plan.get('scan_mode') == "free" and summary.captured >= 2)
+                    or (summary.captured == summary.total and summary.total >= 2)
+                    or (summary.status in ("completed", "stitched") and summary.captured >= 2)
+                )
+                if not ready_for_stitch:
+                    raise ValueError("线性试拼需要至少 2 张已完成的 RAW 实拍图（网格模式需拍完全部格位）。")
+            self._run_stitch_async(action, folder, peak_nits=peak_nits)
+            return
+
+        if action in ("start", "demo", "usb", "disconnect"):
+            if self.joining:
+                raise ValueError("拼接进行中，请稍等。")
+            self.disarm()
+            if action == "disconnect":
+                self.close_camera()
+                self.mode = "idle"
+                self.meta = {}
+                with self.lock:
+                    self.latest_frame_jpg = b""
+                self.reset_session(
+                    str(self.plan.get("fmt", "135")),
+                    float(self.plan.get("mm", 18.0)),
+                    self.pitch,
+                    self.hold,
+                )
+                self.note = "已断开相机。需要时可重新点击「连接 USB 相机」。"
+                return
+            new_mode = action if action != "start" else self.mode
+            if new_mode == "idle":
+                raise ValueError("尚未连接相机。请先连接 USB 相机，或手动进入模拟演示。")
+            width = 18.0 if new_mode == "demo" else float(cmd.get("width", self.plan.get("mm", 18.0)))
+            fmt = str(cmd.get("fmt", self.plan.get("fmt", "135")))
+            pitch = float(cmd.get("pitch", self.pitch))
+            hold = float(cmd.get("hold", self.hold))
+            name = str(cmd.get("name", ""))
+            custom_w = cmd.get("custom_film_w")
+            custom_h = cmd.get("custom_film_h")
+            if not math.isfinite(hold) or pitch not in (4.74, 4.75):
+                raise ValueError("请检查齿孔节距（4.74 / 4.75）与停稳时间。")
+            # Validate plan before touching camera state
+            bracket_settings = self._validate_brackets(
+                cmd.get('bracket_count', self.bracket_count), cmd.get('bracket_step_ev', self.bracket_step_ev))
+            build_plan(fmt, width, custom_film_w=custom_w, custom_film_h=custom_h)
+
+            if action == "usb":
+                if self.cam is None or cmd.get("port"):
+                    self.close_camera()
+                    cam = GPhotoCamera(dual_timeout=self.thresholds.dual_pair_timeout_s)
+                    try:
+                        cam.open(port=cmd.get("port"))
+                        self.meta = cam.info()
+                    except Exception:
+                        try:
+                            cam.close()
+                        except Exception:
+                            pass
+                        raise
+                    self.cam = cam
+                self.mode = "usb"
+            elif action == "demo":
+                self.close_camera()
+                self.mode = "demo"
+                self.meta = self.demo.info()
+
+            keep_pre_shot_calib = action == "start" and not self.history
+            prev_stats = dict(self.stats) if keep_pre_shot_calib and self.stats else {}
+            prev_calib_shots = list(self.calib_shots) if keep_pre_shot_calib and getattr(self, "calib_shots", None) else []
+            prev_calib = dict(self.calib) if keep_pre_shot_calib and self.calib else None
+
+            self.bracket_count, self.bracket_step_ev = bracket_settings
+            self.reset_session(
+                fmt,
+                width,
+                pitch,
+                hold,
+                name=name,
+                custom_film_w=custom_w,
+                custom_film_h=custom_h,
+                scan_mode=cmd.get("scan_mode") or self.scan_mode,
+            )
+            if prev_calib_shots:
+                self.calib_shots = prev_calib_shots
+            if prev_stats:
+                self.stats = prev_stats
+                self._refresh_exposure_recommendation()
+            if prev_calib:
+                self.calib = prev_calib
+            mode_tip = "自由边拍边拼模式：拍完首张后随手推片，缺口自动标红提示。" if self.scan_mode == "free" else "固定网格模式：对准左上角虚线，先手动拍第一张。"
+            if self.mode == "usb":
+                cert_tag = "" if self.meta.get("certified") else "（实验性兼容机型）"
+                self.note = f"已建新组{cert_tag} · {mode_tip}"
+            else:
+                self.note = f"演示模式 · {mode_tip}"
+            return
+
+        if action in ("set", "refresh"):
+            if not self.cam:
+                raise ValueError("请先连接 USB 相机。")
+            if self.history and action == "set":
+                raise ValueError("第一张拍下后已锁定本组相机参数，请另起新组后再调整。")
+            self.disarm()
+            actual_val = ""
+            field_name = str(cmd.get("name", ""))
+            if action == "set":
+                actual_val = self.cam.set_value(field_name, str(cmd["value"]))
+                if field_name == "iso":
+                    # Changing ISO invalidates previous shutter-based RAW exposure measurements
+                    self.calib_shots = []
+                    self.stats = {}
+            self.meta = self.cam.info()
+            rec = self._refresh_exposure_recommendation()
+            if action == "set" and field_name == "shutterspeed":
+                sec = parse_shutter_seconds(actual_val)
+                sec_str = f"（{sec:.3g}s）" if sec else ""
+                tail = f" · {rec['message']}" if rec else "（提示：5D2 实时取景下快门声包含反光板/快门帘复位动作，真实曝光时长以下次 CR2 EXIF 核实为准）"
+                self.note = f"✓ 机身快门已写入并回读确认：{actual_val}{sec_str}{tail}"
+            elif action == "set":
+                self.note = f"✓ 机身 {field_name} 已写入并回读确认：{actual_val}。"
+            else:
+                self.note = "已从机身重新读取参数。"
+            return
+
+        if action == "cal":
+            if self.history:
+                raise ValueError("请在拍摄第一张之前执行定标。")
+            self.disarm()
+            if self.mode == "demo":
+                self.demo.holes = True
+            pitch = float(cmd.get("pitch", self.pitch))
+            self.pitch = pitch if pitch in (4.74, 4.75) else 4.75
+            self.pending = "cal"
+            return
+
+        if action == "test":
+            if self.history or not self.cam:
+                raise ValueError("实拍校准 RAW 仅在连接相机且未拍首张时可用。")
+            self.disarm()
+            pitch = float(cmd.get("pitch", self.pitch))
+            self.pitch = pitch if pitch in (4.74, 4.75) else 4.75
+            self.pending = "test"
+            return
+
+        if action == "arm":
+            if not self.history or not self.target():
+                raise ValueError("请先手动拍摄第一张。")
+            if self.blind:
+                raise ValueError("上一张尚未复核或已失锁，请先在有纹理位置手动拍摄或退回补拍。")
+            self.streak = 0
+            self.disabled.clear()
+            self.still.clear()
+            self.auto = True
+            self.note = "自动快门待命。手推到位后松手，听到完成提示音再移动。"
+            return
+
+        if action == "snap":
+            if not self.target():
+                raise ValueError("本组已全部拍完。")
+            self.disarm()
+            if self.mode == "demo" and self.demo.holes:
+                raise ValueError("请先应用定标或切换回底片画面。")
+            self.pending = "forced" if cmd.get("force") else "manual"
+            return
+
+        if action == "undo":
+            if self.joining:
+                raise ValueError("拼接进行中，请稍等。")
+            self.disarm()
+            if not self.history or self.out is None:
+                return
+            rec = self.history.pop()
+            p = self.out / rec["file"]
+            prefix = f"retake-{make_stamp()}-"
+            candidates = [p, self.out / rec["anchor"]]
+            for bracket in rec.get('brackets') or []:
+                for key in ('file', 'jpeg'):
+                    name = bracket.get(key)
+                    if name and Path(name).name == name:
+                        candidate = self.out / name
+                        candidates.append(candidate)
+            # Recorded spelling first: on case-insensitive macOS volumes a guessed
+            # .JPG path may also open a .jpg file and otherwise rename its casing.
+            for candidate in list(candidates):
+                if candidate.suffix.lower() != '.npy':
+                    candidates.extend([candidate.with_suffix('.JPG'), candidate.with_suffix('.jpg')])
+            for item in dict.fromkeys(candidates):
+                if item.exists():
+                    item.rename(self.out / (prefix + item.name))
+            self.jpeg = self.history[-1].get("jpeg") if self.history else None
+            self.blind = False
+            if self.tile_anchors:
+                self.tile_anchors.pop()
+            if self.tile_thumbs:
+                self.tile_thumbs.pop()
+            if self.tile_anchors:
+                self.ref, self.refpos, self.rot, self.scale = self.tile_anchors[-1]
+            else:
+                self.ref = None
+                self.refpos = (0.0, 0.0)
+                self.rot = 0.0
+                self.scale = 1.0
+            if self.coverage_map is not None:
+                positions = [(float(h["pos"][0]), float(h["pos"][1])) for h in self.history]
+                self.last_coverage = self.coverage_map.analyze(positions)
+            self.lastfile = self.history[-1]["file"] if self.history else ""
+            self.save_logs()
+            self.note = "已退回上一张。原片已重命名留底，请核对位置后补拍。"
+            return
+
+        if action == "nudge" and self.mode == "demo" and self.target():
+            self.demo.holes = False
+            goal = self.target()
+            if cmd.get("goto") and goal is not None:
+                self.demo.x, self.demo.y = float(goal[0]), float(goal[1])
+            else:
+                self.demo.x = float(np.clip(self.demo.x - float(cmd.get("x", 0.0)), -4.0, 48.0))
+                self.demo.y = float(np.clip(self.demo.y - float(cmd.get("y", 0.0)), -4.0, 52.0))
+            self.still.clear()
+            return
+
+        raise ValueError(f"未知命令：{action}")
+
+    def _review_jpeg(self, primary_path: Path, prev_jpg: Path | None = None) -> None:
+        side = primary_path.with_suffix(".JPG")
+        if not side.exists():
+            side = primary_path.with_suffix(".jpg")
+        self.jpeg = None
+        if not side.exists() or side == primary_path:
+            return
+        try:
+            qa = analyze_jpeg(
+                side,
+                pitch=self.pitch,
+                previous=prev_jpg,
+                width_mm=self.plan["mm"],
+                sensor_width_mm=self.sensor_width_mm,
+                thresholds=self.thresholds,
+            )
+            qa["file"] = side.name
+            self.jpeg = qa
+        except Exception as exc:
+            self.jpeg = {"file": side.name, "error": str(exc)}
+
+    def _refresh_exposure_recommendation(self) -> dict[str, Any] | None:
+        if not self.stats or not self.stats.get("channels"):
+            return None
+        fields = self.meta.get("fields") or {}
+        shutter_field = fields.get("shutterspeed") or {}
+        cur_shutter = str(shutter_field.get("value", ""))
+        choices = list(shutter_field.get("choices") or [])
+        rec = recommend_shutter_from_raw(
+            self.stats,
+            cur_shutter,
+            choices,
+            measured_shutter=self.stats.get("measured_shutter"),
+            bracket_count=self.bracket_count,
+            bracket_step_ev=self.bracket_step_ev,
+            prior_calib_shots=getattr(self, "calib_shots", None),
+        )
+        if rec:
+            self.stats["recommendation"] = rec
+        return rec
+
+    def _inspect_calibration_shot(self, frame_bgr: np.ndarray) -> None:
+        assert self.cam is not None
+        pf = self.cam.preflight_capture() if hasattr(self.cam, "preflight_capture") else None
+        out = self.ensure_session_dir()
+        stem = out / f"check_{make_stamp()}"
+        self.publish(frame_jpg=encode_preview_jpg(frame_bgr), busy=True)
+        res = self.cam.capture(stem, preflight_result=pf) if pf is not None else self.cam.capture(stem)
+        self.lastfile = res.primary_path.name
+        self.note = "校准 RAW 已保存，正在分析 Bayer 通道与 EXIF…"
+        self._review_jpeg(res.primary_path)
+        self.stats = raw_channel_stats(res.primary_path, pitch=self.pitch, sensor_width_mm=self.sensor_width_mm)
+        fields = self.meta.get("fields") or {}
+        shutter_field = fields.get("shutterspeed") or {}
+        meas_lbl = str(self.stats.get("exif_shutter") or shutter_field.get("value", ""))
+        self.stats["measured_shutter"] = meas_lbl
+        chs = self.stats.get("channels") or {}
+        meas_sec = self.stats.get("exif_exposure_sec") or parse_shutter_seconds(meas_lbl)
+        if chs and meas_sec:
+            p92_list = [float(c["p92"]) for c in chs.values() if isinstance(c.get("p92"), (int, float))]
+            self.calib_shots.append(
+                {
+                    "shutter": meas_lbl,
+                    "sec": float(meas_sec),
+                    "clip_pct": max(float(c["clip_pct"]) for c in chs.values()),
+                    "p999": max(float(c["p999"]) for c in chs.values()),
+                    "p92": max(p92_list) if p92_list else None,
+                }
+            )
+        rec = self._refresh_exposure_recommendation()
+        if self.jpeg:
+            self.stats["jpeg"] = self.jpeg
+        self.calib = self.stats.get("perfs")
+        if not self.calib and self.jpeg and self.jpeg.get("perfs"):
+            self.calib = {**self.jpeg["perfs"], "src": "jpeg"}
+        elif self.calib:
+            self.calib = {**self.calib, "src": "raw"}
+        write_json_atomic(res.primary_path.with_suffix(".json"), self.stats)
+        if rec:
+            self.note = rec["message"]
+        else:
+            self.note = "校准照已存，请查看 RAW 通道统计。" if not self.calib else "已从校准照识别齿孔，请核对后采用。"
+
+    def _shoot(
+        self,
+        frame_bgr: np.ndarray,
+        gray: np.ndarray,
+        cur_feat,
+        pos: tuple[float, float],
+        angle: float,
+        scale: float,
+        quality: dict[str, Any] | None,
+        src: str,
+    ) -> None:
+        if self.joining:
+            raise ValueError("拼接或导出期间不可拍摄。")
+        pf = None
+        if self.mode == "usb" and self.cam is not None and hasattr(self.cam, "preflight_capture"):
+            pf = self.cam.preflight_capture()
+        out = self.ensure_session_dir()
+        if shutil.disk_usage(out).free < 100_000_000:
+            raise OSError("可用磁盘空间不足 100 MB，停止采集。")
+        idx = len(self.history) + 1
+        stem = out / f"tile_{idx:03d}"
+
+        if src == "auto" and (self.disabled.is_set() or time.monotonic() - self.heartbeat > 1.2):
+            self.disarm("自动快门已暂停。")
+            return
+
+        # Quarantine any unrecorded partial files for this tile_NNN left behind by a previously
+        # interrupted/force-quit bracket sequence so zero files are deleted AND capture isn't blocked.
+        recorded_files = {
+            str(h.get("file", ""))
+            for h in self.history
+        } | {
+            str(b.get(k, ""))
+            for h in self.history
+            for b in (h.get("brackets") or [])
+            for k in ("file", "jpeg")
+        }
+        orphan_stamp = make_stamp()
+        for orphan in sorted(out.glob(f"{stem.name}*")):
+            if orphan.is_file() and orphan.name not in recorded_files and (
+                orphan.stem == stem.name or orphan.stem.startswith(f"{stem.name}_ev")
+            ):
+                try:
+                    orphan.rename(out / f"incomplete-{orphan_stamp}-{orphan.name}")
+                except OSError:
+                    pass
+
+        self.note = "正在拍摄和保存，请保持静止…"
+        self.publish(frame_jpg=encode_preview_jpg(frame_bgr), busy=True)
+
+        brackets = []
+        if self.bracket_count > 1:
+            camera = self.cam if self.mode == 'usb' else self.demo
+            assert camera is not None
+
+            def on_step(index, total, step, stage: str = ""):
+                sh = getattr(step, "shutter", "")
+                sh_part = f" ({sh}s)" if sh else ""
+                stage_tail = f" · {stage}" if stage else ""
+                self.note = f"包围曝光 {index}/{total} · {step.target_ev:+.1f} EV{sh_part}{stage_tail}，请保持静止…"
+                self.publish(busy=True)
+
+            self.note = f"正在采集 {self.bracket_count} 档包围曝光，请保持静止…"
+            self.publish(busy=True)
+            kwargs = {'preflight_result': pf} if pf is not None else {}
+            res, brackets = camera.capture_bracket(
+                stem, bracket_count=self.bracket_count, step_ev=self.bracket_step_ev,
+                on_step=on_step, **kwargs)
+        elif self.mode == "usb":
+            assert self.cam is not None
+            res = self.cam.capture(stem, preflight_result=pf) if pf is not None else self.cam.capture(stem)
+        else:
+            res = self.demo.capture(stem)
+
+        anchor_name = f"{stem.name}.npy"
+        np.save(out / anchor_name, gray, allow_pickle=False)
+        self.history.append(
+            {
+                "file": res.primary_path.name,
+                "pos": [round(float(pos[0]), 5), round(float(pos[1]), 5)],
+                "rotation": float(angle),
+                "scale": float(scale),
+                "anchor": anchor_name,
+                "target": self.target(),
+                "method": src,
+                "match": quality,
+                "after": "待检查",
+                **({'brackets': brackets} if brackets else {}),
+            }
+        )
+        matched_refpos = self.refpos
+        self.ref = cur_feat
+        self.refpos = (float(pos[0]), float(pos[1]))
+        self.rot = float(angle)
+        self.scale = float(scale)
+        self.tile_anchors.append((cur_feat, self.refpos, self.rot, self.scale))
+        self.tile_thumbs.append(encode_thumb_b64(frame_bgr))
+        if self.coverage_map is not None:
+            positions = [(float(h["pos"][0]), float(h["pos"][1])) for h in self.history]
+            self.last_coverage = self.coverage_map.analyze(positions, current_pos=self.refpos)
+        self.lastfile = res.primary_path.name
+        self.still.clear()
+        self.streak = 0
+        self.last_time = None
+        self.save_logs()
+        self.note = f"已保存 {res.primary_path.name}"
+        self.blind = False
+
+        if self.mode == "usb":
+            assert self.cam is not None
+            self.blind = True
+            prev_rec: dict[str, Any] | None = None
+            if len(self.history) > 1:
+                prior = self.history[:-1]
+                if quality is not None:
+                    # Compare against the exact reference anchor tile that live tracking matched
+                    prev_rec = min(
+                        prior,
+                        key=lambda r: math.hypot(
+                            float(r["pos"][0]) - matched_refpos[0],
+                            float(r["pos"][1]) - matched_refpos[1],
+                        ),
+                    )
+                elif self.scan_mode != "free":
+                    prev_rec = prior[-1]
+                else:
+                    # Forced shot in free mode: only compare if an earlier tile actually overlaps >=20%
+                    fov_w = float(self.plan["mm"])
+                    fov_h = float(self.plan.get("height_mm") or fov_w / 1.5)
+                    best = min(
+                        prior,
+                        key=lambda r: max(
+                            abs(float(r["pos"][0]) - pos[0]) / max(fov_w, 1e-3),
+                            abs(float(r["pos"][1]) - pos[1]) / max(fov_h, 1e-3),
+                        ),
+                    )
+                    if (
+                        abs(float(best["pos"][0]) - pos[0]) <= 0.80 * fov_w
+                        and abs(float(best["pos"][1]) - pos[1]) <= 0.80 * fov_h
+                    ):
+                        prev_rec = best
+            prev_jpg = (out / prev_rec["file"]).with_suffix(".JPG") if prev_rec else None
+            if prev_jpg and not prev_jpg.exists():
+                prev_jpg = prev_jpg.with_suffix(".jpg") if prev_jpg.with_suffix(".jpg").exists() else None
+            self._review_jpeg(res.primary_path, prev_jpg)
+
+            concern: str | None = None
+            th = self.thresholds
+            if self.jpeg:
+                q = self.jpeg
+                self.history[-1]["jpeg"] = q
+                if q.get("error"):
+                    concern = "JPEG 解码异常"
+                elif prev_rec and not q.get("match"):
+                    concern = "拍后 JPEG 匹配不足"
+                elif prev_rec and q.get("view_delta_mm"):
+                    dxy = q["view_delta_mm"]
+                    ds = math.hypot(*(pos[j] - prev_rec["pos"][j] - dxy[j] for j in (0, 1)))
+                    q["preview_difference_mm"] = round(ds, 4)
+                    if (
+                        ds > th.jpeg_preview_diff_mm
+                        or abs(q["match"]["rot"]) > th.jpeg_rot_deg
+                        or abs(q["match"]["scale"] - 1.0) > th.jpeg_scale_diff
+                    ):
+                        concern = "JPEG 与预览位移或姿态超阈需复核"
+                self.save_logs()
+
+            time.sleep(0.35)
+            decode_preview_bgr(self.cam.preview_jpeg())
+            after_gray = to_tracking_gray(decode_preview_bgr(self.cam.preview_jpeg()))
+            after_match = match_features(cur_feat, extract_features(after_gray), thresholds=th)
+            if (
+                after_match is None
+                or math.hypot(*after_match["shift"]) > th.post_shift_frac
+                or abs(after_match["rot"]) > th.post_rot_deg
+                or abs(after_match["scale"] - 1.0) > th.post_scale_diff
+            ):
+                self.blind = True
+                self.disarm("已保存，但快门前后画面一致性未通过。请核对原片，可退回补拍或手动继续。")
+                self.history[-1]["after"] = "需复核"
+            else:
+                self.history[-1]["after"] = "预览一致"
+                self.blind = False
+
+            if concern:
+                self.history[-1]["after"] = concern
+                self.disarm(f"已保存 · {concern}。请检查原片，按需退回补拍。")
+        else:
+            self.history[-1]["after"] = "模拟"
+
+        self.save_logs()
+        if self.scan_mode == "free":
+            if self.last_coverage and self.last_coverage.get("complete"):
+                self.disarm(f"{self.note} · 画幅已 100% 完整覆盖（共 {len(self.history)} 张），可直接执行 16-bit 拼接！")
+            elif self.last_coverage:
+                gap_cnt = len(self.last_coverage.get("gaps", []))
+                nxt = self.last_coverage.get("next_region") or ""
+                self.note = f"{self.note} · 覆盖 {self.last_coverage['coverage_pct']:.1f}%（剩 {gap_cnt} 处缺口，建议往「{nxt}」推）"
+        elif not self.target():
+            self.disarm(f"{self.note} · 本组已全部拍完，请核对覆盖并执行拼接。")
+
+    def step(self) -> None:
+        now = time.monotonic()
+        if self.auto and (self.disabled.is_set() or now - self.heartbeat > 1.2):
+            self.disarm("控制界面失去活跃响应，已停用自动快门。")
+
+        if self.mode == "idle":
+            self.publish(size=None, focus=[], reason="未连接 USB 相机")
+            time.sleep(0.15)
+            return
+
+        if self.mode == "usb" and not self.target():
+            self.publish()
+            time.sleep(0.08)
+            return
+
+        if self.mode == "usb":
+            assert self.cam is not None
+            raw_jpg = self.cam.preview_jpeg()
+            frame_bgr = decode_preview_bgr(raw_jpg)
+        else:
+            frame_bgr = self.demo.frame_bgr()
+            raw_jpg = encode_preview_jpg(frame_bgr)
+
+        if frame_bgr.shape[1] <= frame_bgr.shape[0]:
+            raise ValueError("请保持横向全画面取景预览。")
+        if self.viewshape and self.viewshape != frame_bgr.shape and self.history:
+            raise ValueError("预览分辨率发生变化，请关闭局部放大并恢复全幅取景。")
+        self.viewshape = frame_bgr.shape
+
+        t_now = time.monotonic()
+        if self.last_time:
+            inst_fps = 1.0 / max(0.001, t_now - self.last_time)
+            self.fps = 0.78 * self.fps + 0.22 * inst_fps if self.fps else inst_fps
+        self.last_time = t_now
+
+        todo = self.pending
+        self.pending = False
+
+        if todo == "cal":
+            cal = detect_perforations(
+                cv.cvtColor(frame_bgr, cv.COLOR_BGR2GRAY),
+                pitch=self.pitch,
+                sensor_width_mm=self.sensor_width_mm,
+            )
+            if cal:
+                marked = frame_bgr.copy()
+                for x, y in cal["centers"]:
+                    cv.drawMarker(marked, (round(x), round(y)), (76, 231, 255), cv.MARKER_CROSS, 32, 3)
+                cal["preview"] = base64.b64encode(encode_preview_jpg(marked, 88)).decode("ascii")
+                cal["src"] = "preview"
+                self.calib = cal
+                self.note = "已检出完整齿孔，请核对十字标记并按需采用。"
+            else:
+                self.calib = None
+                self.note = "未检出至少三个等距完整齿孔，请移动片边重试或用标尺手填视野宽。"
+        elif todo == "test":
+            self._inspect_calibration_shot(frame_bgr)
+            return
+
+        gray = to_tracking_gray(frame_bgr)
+        cur_feat = extract_features(gray)
+        th = self.thresholds
+
+        frozen = False
+        if self.mode == "usb":
+            if self.prev_gray is None or not np.array_equal(self.prev_gray, gray):
+                self.last_change = t_now
+            self.prev_gray = gray
+            frozen = (t_now - self.last_change) >= th.frozen_frame_timeout_s
+            if frozen:
+                self.disarm("预览帧持续重复（流冻结），自动快门已停。请检查取景更新。")
+
+        goal = self.target()
+        m = self._match_any_anchor(cur_feat) if (self.history and goal is not None) else None
+        w_mm = float(self.plan["mm"])
+        aspect = float(self.plan.get("aspect", 1.5))
+        hold_sec = self.still.add(gray)
+
+        angle = self.rot
+        scale = self.scale
+        pos: tuple[float, float] | None = None
+        diff: list[float] | None = None
+        reason = "已拍完"
+
+        if m and goal is not None:
+            angle += m["rot"]
+            scale *= m["scale"]
+            pos = (self.refpos[0] - m["shift"][0] * w_mm, self.refpos[1] - m["shift"][1] * w_mm / aspect)
+            diff = [pos[0] - goal[0], pos[1] - goal[1]]
+
+        existing_positions = [(float(h["pos"][0]), float(h["pos"][1])) for h in self.history]
+        if self.coverage_map is not None:
+            self.last_coverage = self.coverage_map.analyze(existing_positions, current_pos=pos)
+
+        near = False
+        overlap_ratio = 0.0
+        novel_ratio = 0.0
+        if goal is not None:
+            if not self.history:
+                reason = "对准画幅左上角 · 手动首拍"
+            elif not m or pos is None:
+                reason = "未锁定重叠 · 推回已拍区域"
+            elif abs(angle) > th.max_total_rot_deg or abs(m["rot"]) > th.max_step_rot_deg:
+                reason = "角度偏移 · 扶正片框"
+            elif abs(scale - 1.0) > th.max_total_scale_diff or abs(m["scale"] - 1.0) > th.max_step_scale_diff:
+                reason = "倍率变化 · 检查片面平整"
+            elif self.scan_mode == "free" and self.coverage_map is not None:
+                cov_mask = self.coverage_map.build_mask(existing_positions)
+                overlap_ratio = self.coverage_map.max_overlap_ratio(pos, existing_positions)
+                novel_ratio = self.coverage_map.novel_target_fraction(pos, cov_mask)
+                gaps = self.last_coverage.get("gaps", []) if self.last_coverage else []
+                patches_gap = self.coverage_map.covers_gap_patch(pos, cov_mask, gaps)
+                min_dist_mm = min(
+                    (math.hypot(pos[0] - ex, pos[1] - ey) for ex, ey in existing_positions),
+                    default=999.0,
+                )
+                if self.last_coverage and self.last_coverage.get("next_aim"):
+                    aim = self.last_coverage["next_aim"]
+                    diff = [pos[0] - aim[0], pos[1] - aim[1]]
+                if overlap_ratio < 0.20:
+                    reason = "推太远了 · 略微回退保持重叠"
+                elif novel_ratio < 0.06 and not (patches_gap and min_dist_mm >= 1.2):
+                    nxt = self.last_coverage.get("next_region") if self.last_coverage else None
+                    reason = (
+                        "画幅已 100% 覆盖 · 可直接拼接"
+                        if (self.last_coverage and self.last_coverage.get("complete"))
+                        else f"此处已拍过 · 推向「{nxt or '红色缺口'}」"
+                    )
+                else:
+                    near = True
+                    label_pct = max(1, round(novel_ratio * 100))
+                    reason = f"补缺口到位 (+{label_pct}%) · 松手拍" if novel_ratio < 0.06 else f"新区域到位 (+{label_pct}%) · 松手拍"
+            elif diff is None or max(abs(diff[0]), abs(diff[1])) > th.max_pos_err_mm:
+                reason = "按箭头移动画面"
+            else:
+                near = True
+                reason = "到位停稳 · 请松手"
+
+        if frozen:
+            near = False
+            reason = "重复帧 · 检查 USB"
+        elif self.mode == "usb" and self.fps > 0 and self.fps < th.min_live_fps and goal is not None and self.history:
+            near = False
+            reason = f"预览帧率过低（{self.fps:.1f} fps）"
+
+        if not near:
+            self.streak = 0
+        else:
+            if self.streak == 0:
+                self.around = t_now
+            self.streak += 1
+
+        held = min(hold_sec, t_now - self.around) if near else 0.0
+        ready = near and self.streak >= th.still_min_frames and held >= self.hold
+        if ready:
+            reason = "已停稳 · 可曝光"
+
+        if todo == "manual" and self.history and not (ready or near):
+            self.note = "尚未进入目标范围。请推入靶圈后再拍，或点击「手动接管」。"
+        elif (
+            todo == "forced"
+            or (todo == "manual" and (not self.history or ready or near))
+            or (ready and self.auto and not self.disabled.is_set() and not self.blind and todo is False)
+        ):
+            forced = todo == "forced"
+            use_pos = (float(goal[0]), float(goal[1])) if (forced or pos is None) and goal is not None else pos
+            use_angle = 0.0 if (forced or pos is None) else angle
+            use_scale = 1.0 if (forced or pos is None) else scale
+            assert use_pos is not None
+            self._shoot(frame_bgr, gray, cur_feat, use_pos, use_angle, use_scale, m, str(todo or "auto"))
+            self.publish(frame_jpg=raw_jpg)
+            return
+
+        self.publish(
+            frame_jpg=raw_jpg,
+            size=[int(frame_bgr.shape[1]), int(frame_bgr.shape[0])],
+            focus=focus_scores(gray),
+            live_exposure=analyze_live_exposure(
+                frame_bgr,
+                bracket_count=self.bracket_count,
+                bracket_step_ev=self.bracket_step_ev,
+            ),
+            match=m,
+            delta=diff,
+            current_pos=[round(pos[0], 3), round(pos[1], 3)] if pos is not None else None,
+            overlap_pct=round(overlap_ratio * 100, 1),
+            novel_pct=round(novel_ratio * 100, 1),
+            angle=angle,
+            scale=scale,
+            held=round(held, 2),
+            near=near,
+            ready=ready,
+            reason=reason,
+        )
+
+    def run_loop(self) -> None:
+        failures = 0
+        try:
+            while not self.done:
+                loop_start = time.monotonic()
+                try:
+                    cmd = self.q.get(timeout=0.02 if loop_start - self.heartbeat < 2.0 else 0.15)
+                    with self.operation_lock:
+                        self.handle_command(cmd)
+                except queue.Empty:
+                    pass
+                except Exception as exc:
+                    self.pending = False
+                    self.disarm(str(exc))
+                    self.publish(error=True)
+                    continue
+
+                if self.done:
+                    break
+
+                if time.monotonic() - self.heartbeat > 2.5:
+                    if self.auto:
+                        self.disarm("控制界面未激活，已停用自动快门。")
+                    self.pending = False
+                    # Keep serving occasional state updates without spinning CPU
+                    time.sleep(0.08)
+                    continue
+
+                try:
+                    with self.operation_lock:
+                        self.step()
+                    failures = 0
+                except Exception as exc:
+                    self.pending = False
+                    failures += 1
+                    self.disarm(f"已暂停 · {exc}")
+                    self.publish(error=True)
+                    time.sleep(min(0.25 * failures, 2.0))
+
+                elapsed = time.monotonic() - loop_start
+                time.sleep(max(0.0, 0.08 - elapsed))
+        finally:
+            self.close_camera()
+
+    def list_workspace_sessions(self) -> list[dict[str, Any]]:
+        return [s.to_dict() for s in list_sessions(self.workspace)]
+
+    def delete_workspace_session(self, session_path: str | Path) -> dict[str, str]:
+        """Safely move a session directory to Trash; resets active session state if currently loaded."""
+        if not self.operation_lock.acquire(blocking=False):
+            raise RuntimeError("相机或引擎正在执行操作，请稍后再删除。")
+        try:
+            with self.lock:
+                if self.joining or self.packet.get("busy"):
+                    raise RuntimeError("当前正在拍摄、拼接或导出，请稍后再删除。")
+            target = Path(session_path).expanduser().resolve()
+            is_active = self.out is not None and self.out.resolve() == target
+            if is_active:
+                self.disarm()
+            res = delete_session_to_trash(self.workspace, target)
+            if is_active:
+                self.reset_session(
+                    str(self.plan.get("fmt", "135")),
+                    float(self.plan.get("mm", 18.0)),
+                    self.pitch,
+                    self.hold,
+                    scan_mode=self.scan_mode,
+                )
+            self.note = f"已将拍摄组「{res['deleted']}」移入废纸篓。"
+            self.publish()
+            return res
+        finally:
+            self.operation_lock.release()
+
+    def list_usb_devices(self) -> list[dict[str, Any]]:
+        return [d.to_dict() for d in list_usb_cameras()]
+
+    def run_probe_safe(self, port: str | None = None, preview_frames: int = 8) -> dict[str, Any]:
+        """Run non-destructive hardware diagnostics even while USB camera is already connected."""
+        if not self.operation_lock.acquire(timeout=3.0):
+            return {"ok": False, "error": "相机正在执行拍摄或传输，请稍后再试。"}
+        try:
+            if self.joining or self.packet.get("busy"):
+                return {"ok": False, "error": "当前正在拍摄或后台拼接，请稍后再运行体检。"}
+            if self.mode == "usb" and self.cam is not None and not getattr(self.cam, "is_demo", False):
+                from .camera.gphoto import explain_gp_error, jpeg_dimensions
+
+                report: dict[str, Any] = {
+                    "detected_devices": [d.to_dict() for d in list_usb_cameras()],
+                }
+                try:
+                    info = self.cam.info()
+                    self.meta = info
+                    report.update(info)
+                    if preview_frames > 0:
+                        first_t = time.monotonic()
+                        first_buf = self.cam.preview_jpeg()
+                        width, height = jpeg_dimensions(first_buf)
+                        start_t = time.monotonic()
+                        samples = []
+                        for _ in range(max(0, preview_frames - 1)):
+                            buf = self.cam.preview_jpeg()
+                            w, h = jpeg_dimensions(buf)
+                            samples.append({"width": w, "height": h, "bytes": len(buf)})
+                        elapsed = time.monotonic() - start_t
+                        report["preview"] = {
+                            "width": width,
+                            "height": height,
+                            "first_frame_ms": round((start_t - first_t) * 1000.0, 1),
+                            "fps": round(len(samples) / max(elapsed, 1e-6), 2) if samples else round(self.fps, 2),
+                            "timed_frames": samples,
+                        }
+                    report["ok"] = True
+                except Exception as exc:
+                    report["ok"] = False
+                    report["error"] = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else explain_gp_error(exc)
+                return report
+            from .camera.gphoto import run_readonly_probe
+
+            return run_readonly_probe(port, preview_frames)
+        finally:
+            self.operation_lock.release()

@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+engine/.venv/
+engine/dist/
+engine/build/
+
+# Node / Vite / Tauri
+app/node_modules/
+app/dist/
+app/src-tauri/target/
+app/src-tauri/gen/
+
+# OS & Editors
+.DS_Store
+.AppleDouble
+.LSOverride
+.idea/
+.vscode/
+*.swp
+
+# User Capture Data, RAWs & Diagnostic Probes
+runs/
+.trash/
+*.CR2
+*.cr2
+*.NEF
+*.nef
+*.ARW
+*.arw
+*.RAF
+*.raf
+*.DNG
+*.dng
+*.tif
+*.tiff
+*.avif
+*.xmp
+*.npy
+*.part
+*.probe.json
+*-probe-*.json

@@ -1,0 +1,173 @@
+"""Tests for single-shutter RAW+JPEG pairing, safety rejections, and post-shot JPEG QA."""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import cv2 as cv
+import pytest
+
+from filmdesk_engine.camera import dual
+from filmdesk_engine.camera.demo import DemoCamera
+from filmdesk_engine.camera.gphoto import GPhotoCamera
+from filmdesk_engine.runtime import FilmDeskEngine
+from filmdesk_engine.vision import analyze_jpeg
+
+GP = NS(GP_CAPTURE_IMAGE=1, GP_FILE_TYPE_NORMAL=1, GP_EVENT_FILE_ADDED=2)
+SYNTH_CR2 = b"II*\x00\x10\x00\x00\x00CR\x02\x00\x20\x00\x00\x00" + b"0" * 1_048_576
+
+
+def _pack(frame) -> bytes:
+    return cv.imencode(".jpg", frame, [cv.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+
+
+class FakeGPhotoDevice:
+    def __init__(self, first_ext: str = ".JPG", missing_second: bool = False):
+        self.first_ext = first_ext
+        self.missing_second = missing_second
+        self.shutter_count = 0
+        self.demo = DemoCamera()
+        self.events = []
+
+    def capture(self, _request):
+        self.shutter_count += 1
+        base = f"IMG_{self.shutter_count:04d}"
+
+        def fp(name: str):
+            return NS(folder="/store/DCIM/100CANON", name=name)
+
+        first = fp(base + self.first_ext)
+        other = ".CR2" if self.first_ext == ".JPG" else ".JPG"
+        self.events = [(0, None), (3, None), (2, fp("IMG_9999" + other)), (2, first)]
+        if not self.missing_second:
+            self.events.append((2, fp(base + other)))
+        return first
+
+    def wait_for_event(self, _delay_ms: int):
+        return self.events.pop(0) if self.events else (0, None)
+
+    def file_get(self, _folder: str, name: str, _typ: int):
+        assert "9999" not in name
+        data = SYNTH_CR2 if name.endswith(".CR2") else _pack(self.demo.frame_bgr())
+        return NS(get_data_and_size=lambda: data)
+
+    def capture_preview(self):
+        return NS(get_data_and_size=lambda: _pack(self.demo.frame_bgr()))
+
+    def exit(self):
+        pass
+
+
+def _attach_fake_usb(fake: FakeGPhotoDevice, target: str = "Memory card", fmt: str = "RAW + Large Normal JPEG") -> GPhotoCamera:
+    usb = GPhotoCamera(dual_timeout=0.05)
+    usb._cam = fake
+    usb._gp = GP
+    usb.info = lambda: {
+        "model": "Canon EOS 5D Mark II",
+        "certified": True,
+        "sensor_width_mm": 36.0,
+        "fields": {
+            "imageformat": {"value": fmt},
+            "capturetarget": {"value": target},
+            "drivemode": {"value": "Single"},
+            "shutterspeed": {"value": "1/4"},
+        },
+        "writable": [],
+        "unavailable": [],
+    }
+    return usb
+
+
+def test_dual_format_detection():
+    # Legacy libgphoto2 labels
+    assert dual.is_dual_format("Small Normal JPEG+RAW")
+    assert dual.is_dual_format("RAW + Large Normal JPEG")
+    # Real Canon EOS 5D Mark II libgphoto2 2.5.34 labels
+    for ok_fmt in ("RAW + L", "RAW + cL", "RAW + M", "RAW + cM", "RAW + S", "RAW + cS"):
+        assert dual.is_dual_format(ok_fmt), ok_fmt
+    # Must reject single formats and reduced RAW variants
+    for bad_fmt in (
+        "sRAW1 + Large Fine JPEG",
+        "sRAW + JPEG",
+        "mRAW + L",
+        "mRAW + cL",
+        "sRAW + L",
+        "sRAW + cS",
+        "RAW",
+        "mRAW",
+        "sRAW",
+        "L",
+        "cL",
+        "JPEG",
+    ):
+        assert not dual.is_dual_format(bad_fmt), bad_fmt
+
+
+def test_dual_capture_both_orders_timeout_ram_block_and_post_qa(tmp_path: Path):
+    # Both arrival orders (.JPG first, .CR2 first)
+    for first_ext in (".JPG", ".CR2"):
+        stem = tmp_path / f"qa_{first_ext[1:]}"
+        fake = FakeGPhotoDevice(first_ext=first_ext)
+        fake.demo.holes = True
+        usb = _attach_fake_usb(fake)
+        res = usb.capture(stem)
+        assert fake.shutter_count == 1
+        assert res.primary_path.read_bytes() == SYNTH_CR2
+        assert res.jpeg_path is not None and res.jpeg_path.is_file()
+
+        qa = analyze_jpeg(res.jpeg_path)
+        assert qa["perfs"] is not None and abs(qa["perfs"]["mag"] - 2.0) < 0.01
+
+        # Reject clobbering existing files without firing shutter
+        with pytest.raises(FileExistsError):
+            usb.capture(stem)
+        assert fake.shutter_count == 1
+
+        # Missing companion file must keep first file, raise, and never retry shutter
+        failing = FakeGPhotoDevice(first_ext=first_ext, missing_second=True)
+        part_stem = tmp_path / f"partial_{first_ext[1:]}"
+        with pytest.raises(RuntimeError):
+            dual.capture_pair(failing, GP, part_stem, timeout=0.02)
+        assert failing.shutter_count == 1
+        assert part_stem.with_suffix(first_ext).is_file()
+
+    # Block dual capture to Internal RAM
+    ram_fake = FakeGPhotoDevice()
+    with pytest.raises(RuntimeError):
+        _attach_fake_usb(ram_fake, target="Internal RAM").capture(tmp_path / "ram_test")
+    assert ram_fake.shutter_count == 0
+
+    # Pure RAW works
+    raw_fake = FakeGPhotoDevice(first_ext=".CR2")
+    raw_res = _attach_fake_usb(raw_fake, fmt="RAW").capture(tmp_path / "pure_raw")
+    assert raw_fake.shutter_count == 1
+    assert raw_res.primary_path.read_bytes() == SYNTH_CR2
+    assert raw_res.jpeg_path is None
+
+    # Full Engine integration with post-shot JPEG displacement check & undo
+    eng = FilmDeskEngine(workspace=tmp_path / "runs")
+    sim = FakeGPhotoDevice()
+    eng.mode = "usb"
+    eng.cam = _attach_fake_usb(sim)
+    eng.meta = eng.cam.info()
+    eng.reset_session("135", 18.0, 4.75, 1.2)
+    eng.heartbeat = time.monotonic()
+
+    eng.handle_command({"cmd": "snap"})
+    eng.step()
+    assert eng.jpeg is not None and eng.jpeg["file"] == "tile_001.JPG"
+
+    sim.demo.x = 10.0
+    eng.handle_command({"cmd": "snap", "force": True})
+    eng.step()
+    assert eng.jpeg is not None and eng.jpeg["view_delta_mm"] is not None
+    assert abs(eng.jpeg["view_delta_mm"][0] - 10.0) < 0.08
+    assert sim.shutter_count == 2
+    json.dumps(eng.get_packet(), allow_nan=False)
+
+    eng.handle_command({"cmd": "undo"})
+    assert not (eng.out / "tile_002.CR2").exists()
+    assert not (eng.out / "tile_002.JPG").exists()
+    assert len(list(eng.out.glob("retake-*"))) == 3
