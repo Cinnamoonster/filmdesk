@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from ..config import (
@@ -105,6 +106,10 @@ class GPhotoCamera(CameraBackend):
         self._gp_log_handle: Any = None
         self._model = ""
         self._port = ""
+        self._ability: Any = None
+        self._port_info: Any = None
+        self._cf_baseline_ready = False
+        self._known_cf_stems: set[tuple[str, str]] = set()
         self._profile: CameraProfile = lookup_profile(None)
         self._dual_timeout = dual_timeout
 
@@ -206,6 +211,10 @@ class GPhotoCamera(CameraBackend):
 
             self._model = selected.model
             self._port = selected.port
+            self._ability = ability
+            self._port_info = port_info
+            self._cf_baseline_ready = False
+            self._known_cf_stems.clear()
             self._profile = lookup_profile(selected.model)
             self._restart_lv = False
             self._lv_active = False
@@ -340,10 +349,6 @@ class GPhotoCamera(CameraBackend):
                     raise ValueError("未收到完整的 JPEG 预览。")
                 self._lv_active = True
                 self._lv_frames += 1
-                # Periodically drain EOS PTP events (~once per second at 12fps) so long LiveView
-                # framing/focusing sessions never overflow the 5D2 internal PTP event queue.
-                if self._lv_frames % 12 == 0:
-                    self._drain_events(12, timeout_ms=2)
                 return data
             except Exception as exc:
                 if not resume or attempt == 2:
@@ -369,6 +374,8 @@ class GPhotoCamera(CameraBackend):
         self._restart_lv = False
         self._lv_active = False
         self._lv_frames = 0
+        self._cf_baseline_ready = False
+        self._known_cf_stems.clear()
         self._gp_log_handle = None
         if cam is not None:
             try:
@@ -376,17 +383,11 @@ class GPhotoCamera(CameraBackend):
             except Exception:
                 pass
 
-    def preflight_capture(self) -> tuple[bool, dict[str, Any]]:
-        """Pause active LiveView, drain queued PTP events, and validate camera settings before capture."""
-        if self._lv_active:
-            self._restart_lv = True
-            self._pause_liveview_for_capture()
-        else:
-            self._drain_events(120, timeout_ms=15)
-        fields = self.info()["fields"]
-
+    @staticmethod
+    def validate_capture_fields(fields: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        """Validate capture readiness from an existing camera fields dict (zero USB traffic)."""
         def current(field_name: str) -> str:
-            return fields.get(field_name, {}).get("value", "").strip()
+            return str(fields.get(field_name, {}).get("value", "")).strip()
 
         fmt = current("imageformat") or current("imageformatcf") or current("imagequality")
         is_pair = dual.is_dual_format(fmt)
@@ -400,6 +401,17 @@ class GPhotoCamera(CameraBackend):
         if "bulb" in current("shutterspeed").casefold():
             raise RuntimeError("B 门不适合自动翻拍，请改用限时快门。")
         return is_pair, fields
+
+    def preflight_capture(self, *, cached_fields: dict[str, Any] | None = None) -> tuple[bool, dict[str, Any]]:
+        """Pause active LiveView once and validate camera settings before capture."""
+        if self._lv_active:
+            self._restart_lv = True
+            self._pause_liveview_for_capture()
+        if cached_fields:
+            return self.validate_capture_fields(cached_fields)
+        self._drain_events(40, timeout_ms=10)
+        fields = self.info()["fields"]
+        return self.validate_capture_fields(fields)
 
     def _drain_events(self, limit: int = 120, timeout_ms: int = 15) -> None:
         cam = self._camera()
@@ -425,10 +437,10 @@ class GPhotoCamera(CameraBackend):
         """Cleanly exit EOS LiveView, force physical mirror down, and drain queued PTP events."""
         cam = self._camera()
         gp = self._gp
-        # Drain pending LiveView PropValueChanged / OLCInfoChanged events first so libgphoto2
-        # refreshes EVFOutputDevice before we inspect or write the 'viewfinder' widget.
-        self._drain_events(250, timeout_ms=10)
         need_drop = self._lv_active or force_toggle
+        if not need_drop:
+            return
+        self._drain_events(40, timeout_ms=10)
         if not hasattr(cam, "get_single_config") or not hasattr(gp, "GP_WIDGET_TOGGLE"):
             self._lv_active = False
             return
@@ -440,17 +452,12 @@ class GPhotoCamera(CameraBackend):
                 if vf.get_type() != gp.GP_WIDGET_TOGGLE or vf.get_readonly():
                     break
                 cur_val = int(vf.get_value())
-                if cur_val == 0 and not need_drop:
-                    break
                 if cur_val == 0 and need_drop:
-                    # capture_preview() raises the EOS 5D2 mirror via EVFOutputDevice without
-                    # flipping libgphoto2's cached 'viewfinder' widget from 0 to 1. Sync widget
-                    # to 1 first so set_value(0) marks gp_widget_changed=1 and actually drops mirror!
                     try:
                         vf.set_value(1)
                         cam.set_single_config("viewfinder", vf)
-                        time.sleep(0.06)
-                        self._drain_events(40, timeout_ms=10)
+                        time.sleep(0.05)
+                        self._drain_events(20, timeout_ms=10)
                         vf = cam.get_single_config("viewfinder")
                     except Exception:
                         pass
@@ -461,26 +468,173 @@ class GPhotoCamera(CameraBackend):
             except Exception as exc:
                 if getattr(exc, "code", None) in (-110, -7, -53) and attempt < 3:
                     time.sleep(0.20 * (attempt + 1))
-                    self._drain_events(80, timeout_ms=20)
+                    self._drain_events(40, timeout_ms=15)
                     continue
                 break
 
         if dropped or need_drop:
-            time.sleep(0.48)
-        self._drain_events(300, timeout_ms=15)
+            time.sleep(0.45)
+        self._drain_events(60, timeout_ms=12)
         self._lv_active = False
 
     def _recover_prerelease_mirror(self) -> None:
         """Force mirror-down + settle when Canon EOS firmware rejected 0x910f pre-release."""
         self._pause_liveview_for_capture(force_toggle=True)
-        self._settle_camera(0.40)
+        self._settle_camera(0.35)
 
-    def capture(self, target_stem_path: Path, *, preflight_result: tuple[bool, dict[str, Any]] | None = None) -> CaptureResult:
+    @staticmethod
+    def _gp_list_names(clist: Any) -> list[str]:
+        if hasattr(clist, "keys"):
+            return [str(k) for k in clist.keys()]
+        return [str(x[0] if isinstance(x, tuple) else x) for x in clist]
+
+    def _scan_dcim_files(self, cam=None) -> dict[tuple[str, str], dict[str, str]]:
+        """Return {(dcim_folder, stem_upper): {ext_upper: actual_filename}} across CF/SD storage."""
+        c = cam if cam is not None else self._camera()
+        if not hasattr(c, "folder_list_folders") or not hasattr(c, "folder_list_files"):
+            return {}
+        result: dict[tuple[str, str], dict[str, str]] = {}
+        try:
+            stores = self._gp_list_names(c.folder_list_folders("/"))
+        except Exception:
+            return {}
+        for st in stores:
+            dcim_root = f"/{st.strip('/')}/DCIM"
+            try:
+                subdirs = self._gp_list_names(c.folder_list_folders(dcim_root))
+            except Exception:
+                continue
+            for sub in subdirs:
+                if sub.startswith("."):
+                    continue
+                folder = f"{dcim_root}/{sub.strip('/')}"
+                try:
+                    fnames = self._gp_list_names(c.folder_list_files(folder))
+                except Exception:
+                    continue
+                for fn in fnames:
+                    ext = Path(fn).suffix.upper()
+                    if ext == ".JPEG":
+                        ext = ".JPG"
+                    if ext in SUPPORTED_RAW_EXTS or ext == ".JPG":
+                        stem_up = Path(fn).stem.upper()
+                        result.setdefault((folder, stem_up), {})[ext] = fn
+        return result
+
+    def _ensure_cf_baseline(self) -> None:
+        """Lazily snapshot existing CF card stems once while camera is idle before first capture."""
+        if self._cf_baseline_ready:
+            return
+        cam = self._camera()
+        if hasattr(cam, "folder_list_folders") and hasattr(cam, "folder_list_files"):
+            dcim = self._scan_dcim_files(cam)
+            self._known_cf_stems = set(dcim.keys())
+        self._cf_baseline_ready = True
+
+    def _record_cf_pair(self, folder: str, raw_name: str, jpg_name: str) -> None:
+        self._known_cf_stems.add((str(folder), Path(raw_name).stem.upper()))
+        self._known_cf_stems.add((str(folder), Path(jpg_name).stem.upper()))
+
+    def _reopen_usb_session(self):
+        """Reset wedged PTP/USB bulk pipe and re-initialize the exact same camera session."""
+        gp = self._gp
+        old_cam, self._cam = self._cam, None
+        self._lv_active = False
+        if old_cam is not None:
+            try:
+                old_cam.exit()
+            except Exception:
+                pass
+        time.sleep(0.30)
+        if gp is None:
+            raise RuntimeError("libgphoto2 未初始化。")
+        # Support unit-test injected fake device when _ability is None
+        if self._ability is None or self._port_info is None:
+            if old_cam is not None and hasattr(old_cam, "reopen"):
+                old_cam.reopen()
+                self._cam = old_cam
+                return old_cam
+            raise RuntimeError("USB 会话无法自动重连，请重新点击连接相机。")
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            if sys.platform == "darwin":
+                _release_macos_ptp_for_claim()
+            ports = gp.PortInfoList()
+            ports.load()
+            idx = ports.lookup_path(self._port) if self._port else -1
+            pinfo = ports.get_info(idx) if idx >= 0 else self._port_info
+            cam = gp.Camera()
+            cam.set_abilities(self._ability)
+            cam.set_port_info(pinfo)
+            try:
+                cam.init()
+                self._cam = cam
+                self._port_info = pinfo
+                self._drain_events(30, timeout_ms=10)
+                return cam
+            except Exception as exc:
+                last_exc = exc
+                try:
+                    cam.exit()
+                except Exception:
+                    pass
+                time.sleep(0.40 * (attempt + 1))
+        raise RuntimeError("USB 超时后自动重连相机失败。" + (explain_gp_error(last_exc) if last_exc else ""))
+
+    def _recover_post_trigger_from_cf(self, exposure_sec: float = 0.0):
+        """After a 0x9116 post-trigger USB timeout, reconnect USB and locate the new CF card pair."""
+        time.sleep(max(0.55, float(exposure_sec) * 0.5 + 0.45))
+        cam = self._reopen_usb_session()
+        dcim = self._scan_dcim_files(cam)
+        new_keys = sorted(k for k in dcim.keys() if k not in self._known_cf_stems)
+        if not new_keys:
+            raise dual.PreReleaseConfirmedError(
+                "USB 事件读取超时，已自动重连相机并核实 CF 卡未写入新照片（未产生落卡曝光），可直接重拍本格。"
+            )
+        if len(new_keys) > 1:
+            # Ambiguous multiple new files on CF card: update baseline and ask user to inspect
+            self._known_cf_stems.update(new_keys)
+            raise RuntimeError(
+                f"USB 超时重连后在 CF 卡发现 {len(new_keys)} 组新增文件（{new_keys[-1][1]} 等），为安全起见未自动覆盖，请核对。"
+            )
+        folder, stem_up = new_keys[0]
+        exts = dcim[(folder, stem_up)]
+        raw_name = next((fn for ext, fn in exts.items() if ext in SUPPORTED_RAW_EXTS), None)
+        jpg_name = exts.get(".JPG")
+        if not raw_name or not jpg_name:
+            raise RuntimeError(
+                f"USB 超时重连后 CF 卡新增 {folder}/{stem_up} 文件不完整（仅见 {list(exts.values())}），请核对存储卡。"
+            )
+        return (
+            cam,
+            SimpleNamespace(folder=folder, name=raw_name),
+            SimpleNamespace(folder=folder, name=jpg_name),
+        )
+
+    def capture(
+        self,
+        target_stem_path: Path,
+        *,
+        preflight_result: tuple[bool, dict[str, Any]] | None = None,
+        defer_raw: bool = False,
+    ) -> CaptureResult:
         cam = self._camera()
         stem = Path(target_stem_path)
-        is_pair, _fields = preflight_result if preflight_result is not None else self.preflight_capture()
+        is_pair, fields = preflight_result if preflight_result is not None else self.preflight_capture()
         self._pause_liveview_for_capture()
-        return self._capture_single_ready(cam, stem, is_pair)
+        if is_pair:
+            self._ensure_cf_baseline()
+        shutter_str = str(fields.get("shutterspeed", {}).get("value", "")).strip() if fields else ""
+        from .shutter import parse_shutter_seconds
+        exp_sec = parse_shutter_seconds(shutter_str) or 0.0
+        return self._capture_single_ready(
+            cam,
+            stem,
+            is_pair,
+            exposure_sec=exp_sec,
+            download_raw=not (is_pair and defer_raw),
+            download_jpeg=True,
+        )
 
     def _capture_single_ready(
         self,
@@ -489,22 +643,37 @@ class GPhotoCamera(CameraBackend):
         is_pair: bool,
         *,
         exposure_sec: float = 0.0,
+        download_raw: bool = True,
+        download_jpeg: bool = True,
         on_progress=None,
     ) -> CaptureResult:
         if is_pair:
             self._restart_lv = True
             pair_timeout = max(self._dual_timeout, float(exposure_sec) + 18.0)
-            raw_path, jpg_path = dual.capture_pair(
-                cam,
+            info = dual.capture_pair_ex(
+                self._camera(),
                 self._gp,
                 stem,
                 timeout=pair_timeout,
                 on_progress=on_progress,
+                exposure_sec=exposure_sec,
+                download_raw=download_raw,
+                download_jpeg=download_jpeg,
                 gp_log_clear=self.clear_gp_logs,
                 gp_log_getter=self.recent_gp_logs,
                 on_prerelease_recover=self._recover_prerelease_mirror,
+                on_post_trigger_usb_recover=self._recover_post_trigger_from_cf if self._cf_baseline_ready else None,
+                on_cf_confirmed=self._record_cf_pair,
             )
-            return CaptureResult(primary_path=raw_path, jpeg_path=jpg_path, is_raw=True)
+            return CaptureResult(
+                primary_path=Path(info["raw_path"]),
+                jpeg_path=Path(info["jpg_path"]) if info["jpg_path"] is not None else None,
+                is_raw=True,
+                raw_pending=bool(info["raw_pending"]),
+                remote_folder=str(info["remote_folder"]),
+                remote_raw=str(info["remote_raw"]),
+                remote_jpeg=str(info["remote_jpeg"]),
+            )
 
         # Single full RAW path
         stem.parent.mkdir(parents=True, exist_ok=True)
@@ -577,13 +746,14 @@ class GPhotoCamera(CameraBackend):
         step_ev: float = 2.0,
         *,
         preflight_result: tuple[bool, dict[str, Any]] | None = None,
+        defer_raw: bool = False,
         on_step=None,
     ) -> tuple[CaptureResult, list[dict[str, Any]]]:
         """Execute a stationary software shutter-bracketing sequence (e.g. 0 / -2 / +2 EV).
 
-        LiveView is paused once across the entire bracket to minimize mirror vibration,
-        DIGIC/CF buffers are settled and drained between shots so multi-shot RAW+JPEG bursts
-        do not wedge EOS PTP, and base shutter speed is ALWAYS restored in a finally block.
+        When defer_raw=True in RAW+JPG mode, only the 0 EV preview JPG (~3 MB) is downloaded
+        live; all 3 CR2 files remain safely on the CF card and their exact DCIM coordinates
+        are recorded for end-of-session batch download (reducing live USB traffic by ~25x).
         """
         cam = self._camera()
         stem = Path(target_stem_path)
@@ -592,16 +762,40 @@ class GPhotoCamera(CameraBackend):
         base_shutter = str(shutter_field.get("value", "")).strip()
         choices = list(shutter_field.get("choices") or [])
         steps: list[BracketStep] = plan_shutter_brackets(base_shutter, choices, count=bracket_count, step_ev=step_ev)
+        use_defer = bool(is_pair and defer_raw)
+
+        self._pause_liveview_for_capture()
+        if is_pair:
+            self._ensure_cf_baseline()
 
         if len(steps) == 1:
-            self._pause_liveview_for_capture()
-            res = self._capture_single_ready(cam, stem, is_pair, exposure_sec=steps[0].seconds)
-            return res, [{**steps[0].to_dict(), "file": res.primary_path.name, "jpeg": res.jpeg_path.name if res.jpeg_path else None}]
+            res = self._capture_single_ready(
+                self._camera(),
+                stem,
+                is_pair,
+                exposure_sec=steps[0].seconds,
+                download_raw=not use_defer,
+                download_jpeg=True,
+            )
+            rec_item: dict[str, Any] = {
+                **steps[0].to_dict(),
+                "file": res.primary_path.name,
+                "jpeg": res.jpeg_path.name if res.jpeg_path else None,
+            }
+            if res.raw_pending:
+                rec_item.update(
+                    {
+                        "raw_pending": True,
+                        "remote_folder": res.remote_folder,
+                        "remote_raw": res.remote_raw,
+                        "remote_jpeg": res.remote_jpeg,
+                    }
+                )
+            return res, [rec_item]
 
         if shutter_field.get("readonly"):
             raise RuntimeError("当前相机模式下快门只读，请切到 M 档后再开启包围曝光。")
 
-        self._pause_liveview_for_capture()
         primary_res: CaptureResult | None = None
         records: list[dict[str, Any]] = []
         saved_paths: list[Path] = []
@@ -617,42 +811,56 @@ class GPhotoCamera(CameraBackend):
                             on_step(_i, len(steps), _st)
 
                 if idx > 1:
-                    _notify_stage("等待机身缓存写入与事件清空")
-                    self._settle_camera(0.38)
+                    _notify_stage("等待机身缓存写入")
+                    self._settle_camera(0.28 if use_defer else 0.38)
                 if st.shutter != current_shutter:
                     _notify_stage(f"切换快门至 {st.shutter}s")
                     self.set_value("shutterspeed", st.shutter)
                     current_shutter = st.shutter
-                    self._settle_camera(0.24)
+                    self._settle_camera(0.20)
                 else:
                     _notify_stage(f"准备触发 {st.shutter}s")
                 shot_stem = stem.with_name(stem.name + st.suffix) if st.suffix else stem
+                # In deferred RAW mode: Shot 1 (0 EV) downloads ONLY its JPG for live QA/anchoring;
+                # Shots 2..N (-2 EV / +2 EV) download 0 bytes over USB (confirmed straight on CF card!).
+                dl_raw = not use_defer
+                dl_jpg = True if not use_defer else (idx == 1)
                 try:
                     res = self._capture_single_ready(
-                        cam,
+                        self._camera(),
                         shot_stem,
                         is_pair,
                         exposure_sec=st.seconds,
+                        download_raw=dl_raw,
+                        download_jpeg=dl_jpg,
                         on_progress=_notify_stage,
                     )
                 except TypeError:
-                    res = self._capture_single_ready(cam, shot_stem, is_pair)
-                saved_paths.append(res.primary_path)
-                if res.jpeg_path is not None:
+                    res = self._capture_single_ready(self._camera(), shot_stem, is_pair)
+                if not res.raw_pending and res.primary_path.exists():
+                    saved_paths.append(res.primary_path)
+                if res.jpeg_path is not None and res.jpeg_path.exists():
                     saved_paths.append(res.jpeg_path)
                 if idx == 1:
                     primary_res = res
-                records.append(
-                    {
-                        **st.to_dict(),
-                        "file": res.primary_path.name,
-                        "jpeg": res.jpeg_path.name if res.jpeg_path else None,
-                    }
-                )
+                rec_entry: dict[str, Any] = {
+                    **st.to_dict(),
+                    "file": res.primary_path.name,
+                    "jpeg": res.jpeg_path.name if res.jpeg_path else None,
+                }
+                if res.raw_pending:
+                    rec_entry.update(
+                        {
+                            "raw_pending": True,
+                            "remote_folder": res.remote_folder,
+                            "remote_raw": res.remote_raw,
+                            "remote_jpeg": res.remote_jpeg,
+                        }
+                    )
+                records.append(rec_entry)
             completed_all = True
         except Exception as exc:
             # Preserve any already-downloaded files from this incomplete bracket under incomplete-*
-            # so zero captures are lost AND the user can cleanly re-shoot this tile index later.
             stamp = time.strftime("%H%M%S")
             quarantined: list[str] = []
             for p in saved_paths:
@@ -665,19 +873,74 @@ class GPhotoCamera(CameraBackend):
                         pass
             if quarantined:
                 raise RuntimeError(
-                    f"{exc}（前序已收到的 {len(quarantined)} 个包围分片已安全更名为 incomplete-{stamp}-* 留底，重连后可直接重拍本格）"
+                    f"{exc}（前序已收到的 {len(quarantined)} 个本地文件已安全更名为 incomplete-{stamp}-* 留底，可直接重拍本格）"
                 ) from exc
             raise
         finally:
             self._restart_lv = True
             if current_shutter != base_shutter:
                 try:
-                    self._settle_camera(0.25 if completed_all else 0.15)
+                    self._settle_camera(0.22 if completed_all else 0.15)
                     self.set_value("shutterspeed", base_shutter)
                 except Exception:
                     pass
         assert primary_res is not None
         return primary_res, records
+
+    def download_deferred_raws(
+        self,
+        pending_items: list[dict[str, str]],
+        out_dir: Path,
+        *,
+        on_progress=None,
+    ) -> list[str]:
+        """Batch-download deferred CR2/RAW files from CF card while LiveView is completely off."""
+        if not pending_items:
+            return []
+        self._camera()
+        self._pause_liveview_for_capture()
+        self._restart_lv = True
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        downloaded: list[str] = []
+        total = len(pending_items)
+        for idx, item in enumerate(pending_items, 1):
+            local_name = str(item["local_file"])
+            remote_folder = str(item["remote_folder"])
+            remote_raw = str(item["remote_raw"])
+            dst = out_dir / local_name
+            if dst.is_file():
+                downloaded.append(local_name)
+                continue
+            if shutil.disk_usage(out_dir).free < 100_000_000:
+                raise OSError("磁盘可用空间不足 100 MB，已暂停批量回传。")
+            if on_progress:
+                on_progress(f"正在从相机 CF 卡批量回传 CR2 原片 ({idx}/{total})：{remote_raw} → {local_name}…")
+            last_err: Exception | None = None
+            for attempt in range(3):
+                try:
+                    dual.download_remote_file(self._camera(), self._gp, remote_folder, remote_raw, dst)
+                    last_err = None
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    if getattr(exc, "code", None) in (-7, -10, -34, -52, -110) and attempt < 2:
+                        try:
+                            self._reopen_usb_session()
+                        except Exception:
+                            time.sleep(0.5 * (attempt + 1))
+                        continue
+                    raise RuntimeError(
+                        f"回传 {remote_raw} → {local_name} 失败（已完成 {len(downloaded)}/{total}）："
+                        + explain_gp_error(exc)
+                    ) from exc
+            if last_err is not None:
+                raise RuntimeError(f"回传 {remote_raw} 失败：{explain_gp_error(last_err)}") from last_err
+            downloaded.append(local_name)
+            if idx % 4 == 0:
+                self._drain_events(20, timeout_ms=10)
+        self._drain_events(30, timeout_ms=10)
+        return downloaded
 
 
 def run_readonly_probe(port: str | None = None, preview_frames: int = 12) -> dict[str, Any]:

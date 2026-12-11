@@ -123,6 +123,15 @@ class SessionDeletePayload(BaseModel):
     path: str
 
 
+class RawSyncPayload(BaseModel):
+    session_path: str | None = None
+
+
+class RawImportDirPayload(BaseModel):
+    source_dir: str
+    session_path: str | None = None
+
+
 class DarktableActionPayload(BaseModel):
     mosaic_path: str | None = None
     style_xmp: str | None = None
@@ -191,6 +200,38 @@ def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
         require_token(x_desk)
         try:
             res = await asyncio.to_thread(engine.delete_workspace_session, payload.path)
+            return {"ok": True, **res, "sessions": engine.list_workspace_sessions()}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/raws/sync")
+    async def sync_deferred_raws(
+        payload: RawSyncPayload,
+        x_desk: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        require_token(x_desk)
+        try:
+            res = await asyncio.to_thread(engine.start_sync_deferred_raws, payload.session_path)
+            return {"ok": True, **res}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/raws/import-dir")
+    async def import_deferred_raws_dir(
+        payload: RawImportDirPayload,
+        x_desk: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        require_token(x_desk)
+        try:
+            res = await asyncio.to_thread(
+                engine.import_deferred_raws,
+                payload.source_dir,
+                payload.session_path,
+            )
             return {"ok": True, **res, "sessions": engine.list_workspace_sessions()}
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

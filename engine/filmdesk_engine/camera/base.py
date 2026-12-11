@@ -32,6 +32,10 @@ class CaptureResult:
     jpeg_path: Path | None = None
     is_raw: bool = True
     brackets: tuple[BracketShot, ...] = ()
+    raw_pending: bool = False
+    remote_folder: str = ""
+    remote_raw: str = ""
+    remote_jpeg: str = ""
 
 
 class CameraBackend(ABC):

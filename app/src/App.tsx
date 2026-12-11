@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ExternalLink, X } from "lucide-react";
-import { FilmDeskClient, openFolderNative, resolveEngineConnection } from "./api/client";
+import { FilmDeskClient, openFolderNative, pickDirectoryNative, resolveEngineConnection } from "./api/client";
 import { CalibrationPanel } from "./components/CalibrationPanel";
 import { ControlPanel } from "./components/ControlPanel";
 import { LiveViewport } from "./components/LiveViewport";
@@ -298,6 +298,36 @@ export default function App() {
     }
   };
 
+  const handleSyncDeferredRaws = async () => {
+    if (!clientRef.current) return;
+    setErrorBanner("");
+    try {
+      await clientRef.current.syncDeferredRaws(packet?.where);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleImportDeferredRaws = async () => {
+    if (!clientRef.current) return;
+    setErrorBanner("");
+    try {
+      const dir = await pickDirectoryNative("选择 CF 读卡器盘符或 DCIM 目录（自动按文件名匹配本组 CR2）");
+      if (!dir) return;
+      const res = await clientRef.current.importDeferredRawsFromDir(dir, packet?.where);
+      setSessions(res.sessions);
+      if (res.imported > 0 && res.remaining === 0) {
+        setToast({ text: `✓ 已从读卡器秒拷导入全部 ${res.imported} 个 CR2 原片！` });
+      } else if (res.imported > 0) {
+        setToast({ text: `已导入 ${res.imported} 个 CR2，尚有 ${res.remaining} 个未在该目录找到。` });
+      } else {
+        setErrorBanner(`未在所选目录匹配到本组待回传的 CR2（尚待导入 ${res.remaining} 个）。`);
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const isStudio = activeTab === "stitch";
 
   return (
@@ -529,6 +559,8 @@ export default function App() {
                   setErrorBanner(err instanceof Error ? err.message : String(err));
                 }
               }}
+              onSyncDeferredRaws={handleSyncDeferredRaws}
+              onImportDeferredRaws={handleImportDeferredRaws}
             />
           )}
         </main>
@@ -556,6 +588,9 @@ export default function App() {
             onRefreshCamera={() => runCmd({ cmd: "refresh" })}
             onSetCameraField={(name, value) => runCmd({ cmd: "set", name, value })}
             onSetPreset={(preset) => runCmd({ cmd: "set_preset", preset })}
+            onToggleDeferRaw={(enabled) => runCmd({ cmd: "set_defer_raw", enabled })}
+            onSyncDeferredRaws={handleSyncDeferredRaws}
+            onImportDeferredRaws={handleImportDeferredRaws}
             onQuickLinearStitch={() => triggerRecommendedStitch(1000)}
             onGoToStitch={() => setActiveTab("stitch")}
           />

@@ -82,9 +82,110 @@ class SessionSummary:
     has_raw: bool
     resumable: bool
     warnings: list[str]
+    pending_raw_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def collect_pending_raws(
+    session_dir: Path,
+    history: list[dict[str, Any]] | None = None,
+) -> list[dict[str, str]]:
+    """Return all deferred RAW entries whose local file has not yet been copied into session_dir."""
+    session_dir = Path(session_dir)
+    if history is None:
+        shots_file = session_dir / "shots.json"
+        if not shots_file.is_file():
+            return []
+        try:
+            history = json.loads(shots_file.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+    seen: set[str] = set()
+    pending: list[dict[str, str]] = []
+    for rec in history or []:
+        brackets = rec.get("brackets") or []
+        if brackets:
+            for b in brackets:
+                lf = str(b.get("file") or "").strip()
+                rr = str(b.get("remote_raw") or "").strip()
+                rf = str(b.get("remote_folder") or "").strip()
+                if lf and rr and lf not in seen and not (session_dir / lf).is_file():
+                    seen.add(lf)
+                    pending.append({"local_file": lf, "remote_folder": rf, "remote_raw": rr})
+        else:
+            lf = str(rec.get("file") or "").strip()
+            rr = str(rec.get("remote_raw") or "").strip()
+            rf = str(rec.get("remote_folder") or "").strip()
+            if lf and rr and lf not in seen and not (session_dir / lf).is_file():
+                seen.add(lf)
+                pending.append({"local_file": lf, "remote_folder": rf, "remote_raw": rr})
+    return pending
+
+
+def mark_synced_raws_in_shots(session_dir: Path) -> list[dict[str, Any]]:
+    """Clear raw_pending flags in shots.json for all files now present on disk."""
+    shots_file = Path(session_dir) / "shots.json"
+    if not shots_file.is_file():
+        return []
+    history: list[dict[str, Any]] = json.loads(shots_file.read_text(encoding="utf-8"))
+    changed = False
+    for rec in history:
+        fn = str(rec.get("file") or "")
+        if rec.get("raw_pending") and fn and (session_dir / fn).is_file():
+            rec["raw_pending"] = False
+            changed = True
+        for b in rec.get("brackets") or []:
+            bf = str(b.get("file") or "")
+            if b.get("raw_pending") and bf and (session_dir / bf).is_file():
+                b["raw_pending"] = False
+                changed = True
+    if changed:
+        write_json_atomic(shots_file, history)
+    return history
+
+
+def import_deferred_raws_from_dir(session_dir: Path, source_dir: Path) -> dict[str, Any]:
+    """Match and atomically copy deferred RAWs from a CF card reader folder (e.g. /Volumes/EOS_DIGITAL)."""
+    from .camera import dual
+
+    session_dir = Path(session_dir).expanduser().resolve()
+    source_dir = Path(source_dir).expanduser().resolve()
+    if not session_dir.is_dir():
+        raise ValueError("拍摄组目录不存在。")
+    if not source_dir.is_dir():
+        raise ValueError(f"读卡器或源目录不存在：{source_dir}")
+    pending = collect_pending_raws(session_dir)
+    if not pending:
+        return {"imported": 0, "remaining": 0, "files": []}
+
+    wanted_names = {item["remote_raw"].upper() for item in pending}
+    source_index: dict[str, Path] = {}
+    for candidate in source_dir.rglob("*"):
+        if not candidate.is_file() or candidate.name.startswith("."):
+            continue
+        up = candidate.name.upper()
+        if up in wanted_names and up not in source_index:
+            source_index[up] = candidate
+
+    imported: list[str] = []
+    for item in pending:
+        src_file = source_index.get(item["remote_raw"].upper())
+        if src_file is None:
+            continue
+        dst = session_dir / item["local_file"]
+        if dst.is_file():
+            continue
+        data = src_file.read_bytes()
+        ext = dst.suffix.upper()
+        valid = dual.validate_file_bytes(ext, data)
+        dual.publish_atomic(dst, data, valid)
+        imported.append(dst.name)
+
+    mark_synced_raws_in_shots(session_dir)
+    remaining = len(collect_pending_raws(session_dir))
+    return {"imported": len(imported), "remaining": remaining, "files": imported}
 
 
 def inspect_session(session_dir: Path) -> SessionSummary | None:
@@ -122,23 +223,39 @@ def inspect_session(session_dir: Path) -> SessionSummary | None:
     if part_files:
         warnings.append(f"存在 {len(part_files)} 个未完成传输的 .part 临时文件，请先核对。")
 
+    pending_raws: set[str] = set()
     for idx, rec in enumerate(history, 1):
         fname = rec.get("file", "")
         fpath = session_dir / fname
+        brackets = rec.get("brackets") or []
+        primary_bracket = next((b for b in brackets if str(b.get("file", "")) == fname), None)
+        has_remote_primary = bool(rec.get("remote_raw") or (primary_bracket and primary_bracket.get("remote_raw")))
+        has_preview_jpg = fpath.with_suffix(".JPG").is_file() or fpath.with_suffix(".jpg").is_file()
         if not fpath.is_file():
-            warnings.append(f"缺少第 {idx} 张原片：{fname}")
+            if has_remote_primary and has_preview_jpg:
+                pending_raws.add(fname)
+                has_raw = True
+            else:
+                warnings.append(f"缺少第 {idx} 张原片：{fname}")
         elif fpath.suffix.upper() in SUPPORTED_RAW_EXTS:
             has_raw = True
-        for b in rec.get("brackets") or []:
+        for b in brackets:
             bf = str(b.get("file", ""))
-            if bf and bf != fname and not (session_dir / bf).is_file():
-                warnings.append(f"缺少第 {idx} 张包围原片：{bf}")
+            if bf and not (session_dir / bf).is_file():
+                if b.get("remote_raw") and has_preview_jpg:
+                    pending_raws.add(bf)
+                    has_raw = True
+                elif bf != fname:
+                    warnings.append(f"缺少第 {idx} 张包围原片：{bf}")
         anchor = rec.get("anchor", "")
         if anchor and not (session_dir / anchor).is_file():
             warnings.append(f"缺少第 {idx} 张视觉锚点：{anchor}")
         after = rec.get("after", "")
         if after and after not in ("预览一致", "模拟", "OK"):
             review_needed = True
+
+    if pending_raws:
+        warnings.append(f"有 {len(pending_raws)} 个 CR2 原片暂存 CF 卡，拼接时将自动批量回传。")
 
     has_mosaic = (
         (session_dir / "mosaic.tif").is_file()
@@ -183,6 +300,7 @@ def inspect_session(session_dir: Path) -> SessionSummary | None:
         has_raw=has_raw,
         resumable=resumable,
         warnings=warnings,
+        pending_raw_count=len(pending_raws),
     )
 
 

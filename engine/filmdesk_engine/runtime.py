@@ -29,11 +29,14 @@ from .color import (
 from .color.xdr import _validate_luminance
 from .config import TOLERANCE_PRESETS, VisionThresholds, default_workspace_dir, lookup_profile
 from .session import (
+    collect_pending_raws,
     delete_session_to_trash,
+    import_deferred_raws_from_dir,
     inspect_session,
     list_sessions,
     load_session_for_resume,
     make_stamp,
+    mark_synced_raws_in_shots,
     sanitize_label,
     write_json_atomic,
     write_tile_configuration,
@@ -104,6 +107,7 @@ class FilmDeskEngine:
 
         self.done = False
         self.joining = False
+        self.joining_folder: Path | None = None
         self.stitch_progress = ""
         self.last_mosaic_path: str = ""
         self.last_hdr_mosaic: str = ""
@@ -116,6 +120,7 @@ class FilmDeskEngine:
         self.darktable_preset: str = "auto_color"
         self.auto_grade_darktable: bool = True
         self.auto_open_darktable: bool = False
+        self.defer_raw: bool = True
         self.q: queue.Queue[dict[str, Any]] = queue.Queue(16)
 
         self.disabled = threading.Event()
@@ -402,6 +407,8 @@ class FilmDeskEngine:
             "darktable_preset": self.darktable_preset,
             "auto_grade_darktable": self.auto_grade_darktable,
             "auto_open_darktable": self.auto_open_darktable,
+            "defer_raw": self.defer_raw,
+            "pending_raw_count": len(collect_pending_raws(self.out, self.history)) if self.out is not None else 0,
             "tolerance_preset": self.tolerance_preset,
             "thresholds": self.thresholds.to_dict(),
             **extra,
@@ -577,12 +584,98 @@ class FilmDeskEngine:
                 return m
         return None
 
+    def _sync_pending_raws_blocking(self, folder: Path, notify) -> int:
+        """If folder has deferred CR2 files still on the CF card, pull them cleanly over USB."""
+        pending = collect_pending_raws(folder)
+        if not pending:
+            return 0
+        if self.mode != "usb" or self.cam is None or not hasattr(self.cam, "download_deferred_raws"):
+            raise RuntimeError(
+                f"本组尚有 {len(pending)} 个 CR2 原片暂存于相机 CF 卡：请先连接 USB 相机自动回传，或点击「从读卡器目录导入 CR2」。"
+            )
+        with self.operation_lock:
+            downloaded = self.cam.download_deferred_raws(pending, folder, on_progress=notify)
+        updated_hist = mark_synced_raws_in_shots(folder)
+        if self.out is not None and self.out.resolve() == folder.resolve() and updated_hist:
+            self.history = updated_hist
+        remaining = collect_pending_raws(folder)
+        if remaining:
+            raise RuntimeError(f"仍有 {len(remaining)} 个 CR2 原片未回传成功（如 {remaining[0]['local_file']}）。")
+        return len(downloaded)
+
+    def start_sync_deferred_raws(self, folder_path: str | Path | None = None) -> dict[str, Any]:
+        """Start background USB batch download of deferred CR2 files for the target session."""
+        folder = Path(folder_path).expanduser().resolve() if folder_path else self.out
+        if folder is None or not folder.is_dir():
+            raise ValueError("请先选择有效的拍摄组目录。")
+        pending = collect_pending_raws(folder)
+        if not pending:
+            self.note = "本组全部 CR2 原片均已就绪，无需回传。"
+            self.publish()
+            return {"started": False, "pending": 0}
+        if self.mode != "usb" or self.cam is None or not hasattr(self.cam, "download_deferred_raws"):
+            raise RuntimeError("请先连接 USB 相机，或使用「从读卡器目录导入 CR2」。")
+
+        def worker() -> None:
+            try:
+                def on_progress(msg: str) -> None:
+                    self.stitch_progress = msg
+                    self.note = msg
+                    self.publish()
+
+                cnt = self._sync_pending_raws_blocking(folder, on_progress)
+                self.stitch_progress = f"已从 CF 卡回传全部 {cnt} 个 CR2 原片，可随时执行拼接！"
+                self.note = self.stitch_progress
+            except Exception as exc:
+                self.stitch_progress = f"CR2 回传中断：{exc}"
+                self.note = self.stitch_progress
+            finally:
+                self.joining = False
+                self.joining_folder = None
+                self.publish()
+
+        with self.lock:
+            if self.joining or self.packet.get("busy"):
+                raise RuntimeError("当前正在拍摄、回传或拼接，请稍等。")
+            self.joining = True
+            self.joining_folder = folder
+        self.disarm()
+        self.pending = False
+        self.stitch_progress = f"准备从 CF 卡批量回传 {len(pending)} 个 CR2 原片…"
+        self.note = self.stitch_progress
+        self.publish()
+        threading.Thread(target=worker, daemon=False).start()
+        return {"started": True, "pending": len(pending)}
+
+    def import_deferred_raws(self, source_dir: str | Path, folder_path: str | Path | None = None) -> dict[str, Any]:
+        """Import deferred CR2 files from a mounted CF card reader folder (e.g. /Volumes/EOS_DIGITAL)."""
+        folder = Path(folder_path).expanduser().resolve() if folder_path else self.out
+        if folder is None or not folder.is_dir():
+            raise ValueError("请先选择有效的拍摄组目录。")
+        res = import_deferred_raws_from_dir(folder, Path(source_dir))
+        if self.out is not None and self.out.resolve() == folder.resolve():
+            shots_file = folder / "shots.json"
+            if shots_file.is_file():
+                self.history = json.loads(shots_file.read_text(encoding="utf-8"))
+        if res["remaining"] == 0 and res["imported"] > 0:
+            self.note = f"✓ 已从读卡器秒拷导入全部 {res['imported']} 个 CR2 原片，可直接开始拼接！"
+        elif res["imported"] > 0:
+            self.note = f"已从该目录导入 {res['imported']} 个 CR2，尚差 {res['remaining']} 个未找到。"
+        else:
+            self.note = f"未在该目录下匹配到待回传的 CR2（尚待导入 {res['remaining']} 个）。"
+        self.publish()
+        return res
+
     def _run_stitch_async(self, kind: str, folder: Path, peak_nits: float = 1000.0) -> None:
         def worker() -> None:
             try:
                 def on_progress(msg: str) -> None:
                     self.stitch_progress = msg
                     self.note = msg
+                    self.publish()
+
+                if kind in ("hdr_stitch", "linear"):
+                    self._sync_pending_raws_blocking(folder, on_progress)
 
                 if kind == "hdr_stitch":
                     result = process_hdr_stitch(folder, notify=on_progress, peak_nits=peak_nits)
@@ -646,12 +739,14 @@ class FilmDeskEngine:
                 self.note = f"拼接未完成 · {exc}"
             finally:
                 self.joining = False
+                self.joining_folder = None
                 self.publish()
 
         with self.lock:
             if self.joining:
                 raise ValueError("已有拼接或 XDR 导出正在运行。")
             self.joining = True
+            self.joining_folder = folder.resolve()
         self.disarm()
         self.pending = False
         self.stitch_progress = "正在初始化拼接任务…"
@@ -666,7 +761,7 @@ class FilmDeskEngine:
     ) -> dict:
         """Serialize HTTP re-exports with stitching and session changes."""
         _validate_luminance(peak_nits)
-        if not self.operation_lock.acquire(blocking=False):
+        if not self.operation_lock.acquire(timeout=0.35):
             raise RuntimeError("相机正在执行操作，请稍等。")
         try:
             with self.lock:
@@ -676,6 +771,7 @@ class FilmDeskEngine:
                 if not target:
                     raise ValueError("当前没有可导出的线性拼接 TIFF。")
                 self.joining = True
+                self.joining_folder = Path(target).expanduser().resolve().parent
             self.disarm()
             self.pending = False
         finally:
@@ -686,6 +782,7 @@ class FilmDeskEngine:
             return result
         finally:
             self.joining = False
+            self.joining_folder = None
             self.publish()
 
     def grade_current_with_darktable(
@@ -697,7 +794,7 @@ class FilmDeskEngine:
         """Serialize headless Darktable negadoctor preset grading with stitching/capture."""
         if preset_id not in FILM_STOCK_PRESETS:
             raise ValueError(f"不支持的胶卷预设：{preset_id}")
-        if not self.operation_lock.acquire(blocking=False):
+        if not self.operation_lock.acquire(timeout=2.0):
             raise RuntimeError("相机正在执行操作，请稍等。")
         try:
             with self.lock:
@@ -707,6 +804,7 @@ class FilmDeskEngine:
                 if not target:
                     raise ValueError("当前没有可去色罩的线性拼接 TIFF，请先完成拼接。")
                 self.joining = True
+                self.joining_folder = Path(target).expanduser().resolve().parent
             self.disarm()
             self.pending = False
             self.darktable_preset = preset_id
@@ -730,6 +828,7 @@ class FilmDeskEngine:
             raise
         finally:
             self.joining = False
+            self.joining_folder = None
             self.publish()
 
     def handle_command(self, cmd: dict[str, Any]) -> None:
@@ -772,6 +871,17 @@ class FilmDeskEngine:
         if action == "set_auto_darktable":
             self.auto_open_darktable = bool(cmd.get("enabled", False))
             self.note = "已开启拼接后自动在 Darktable 打开。" if self.auto_open_darktable else "已关闭自动打开 Darktable。"
+            return
+        if action == "set_defer_raw":
+            self.defer_raw = bool(cmd.get("enabled", True))
+            self.note = (
+                "已开启极速防卡模式：拍时仅传预览 JPG，CR2 原片暂存 CF 卡并在拼接前统一批量拉取。"
+                if self.defer_raw
+                else "已切换为逐张实时回传 CR2+JPG 模式。"
+            )
+            return
+        if action == "sync_raws":
+            self.start_sync_deferred_raws(cmd.get("path"))
             return
         if action == "set_auto_grade_darktable":
             self.auto_grade_darktable = bool(cmd.get("enabled", True))
@@ -1145,7 +1255,11 @@ class FilmDeskEngine:
             raise ValueError("拼接或导出期间不可拍摄。")
         pf = None
         if self.mode == "usb" and self.cam is not None and hasattr(self.cam, "preflight_capture"):
-            pf = self.cam.preflight_capture()
+            cached_f = (self.meta.get("fields") or None) if self.history else None
+            try:
+                pf = self.cam.preflight_capture(cached_fields=cached_f)
+            except TypeError:
+                pf = self.cam.preflight_capture()
         out = self.ensure_session_dir()
         if shutil.disk_usage(out).free < 100_000_000:
             raise OSError("可用磁盘空间不足 100 MB，停止采集。")
@@ -1194,32 +1308,55 @@ class FilmDeskEngine:
 
             self.note = f"正在采集 {self.bracket_count} 档包围曝光，请保持静止…"
             self.publish(busy=True)
-            kwargs = {'preflight_result': pf} if pf is not None else {}
-            res, brackets = camera.capture_bracket(
-                stem, bracket_count=self.bracket_count, step_ev=self.bracket_step_ev,
-                on_step=on_step, **kwargs)
+            kwargs: dict[str, Any] = {'preflight_result': pf} if pf is not None else {}
+            if self.mode == 'usb':
+                kwargs['defer_raw'] = self.defer_raw
+            try:
+                res, brackets = camera.capture_bracket(
+                    stem, bracket_count=self.bracket_count, step_ev=self.bracket_step_ev,
+                    on_step=on_step, **kwargs)
+            except TypeError:
+                kwargs.pop('defer_raw', None)
+                res, brackets = camera.capture_bracket(
+                    stem, bracket_count=self.bracket_count, step_ev=self.bracket_step_ev,
+                    on_step=on_step, **kwargs)
         elif self.mode == "usb":
             assert self.cam is not None
-            res = self.cam.capture(stem, preflight_result=pf) if pf is not None else self.cam.capture(stem)
+            try:
+                res = (
+                    self.cam.capture(stem, preflight_result=pf, defer_raw=self.defer_raw)
+                    if pf is not None
+                    else self.cam.capture(stem, defer_raw=self.defer_raw)
+                )
+            except TypeError:
+                res = self.cam.capture(stem, preflight_result=pf) if pf is not None else self.cam.capture(stem)
         else:
             res = self.demo.capture(stem)
 
         anchor_name = f"{stem.name}.npy"
         np.save(out / anchor_name, gray, allow_pickle=False)
-        self.history.append(
-            {
-                "file": res.primary_path.name,
-                "pos": [round(float(pos[0]), 5), round(float(pos[1]), 5)],
-                "rotation": float(angle),
-                "scale": float(scale),
-                "anchor": anchor_name,
-                "target": self.target(),
-                "method": src,
-                "match": quality,
-                "after": "待检查",
-                **({'brackets': brackets} if brackets else {}),
-            }
-        )
+        rec_entry: dict[str, Any] = {
+            "file": res.primary_path.name,
+            "pos": [round(float(pos[0]), 5), round(float(pos[1]), 5)],
+            "rotation": float(angle),
+            "scale": float(scale),
+            "anchor": anchor_name,
+            "target": self.target(),
+            "method": src,
+            "match": quality,
+            "after": "待检查",
+            **({'brackets': brackets} if brackets else {}),
+        }
+        if getattr(res, "raw_pending", False):
+            rec_entry.update(
+                {
+                    "raw_pending": True,
+                    "remote_folder": res.remote_folder,
+                    "remote_raw": res.remote_raw,
+                    "remote_jpeg": res.remote_jpeg,
+                }
+            )
+        self.history.append(rec_entry)
         matched_refpos = self.refpos
         self.ref = cur_feat
         self.refpos = (float(pos[0]), float(pos[1]))
@@ -1235,7 +1372,10 @@ class FilmDeskEngine:
         self.streak = 0
         self.last_time = None
         self.save_logs()
-        self.note = f"已保存 {res.primary_path.name}"
+        if getattr(res, "raw_pending", False):
+            self.note = f"已保存预览 {stem.name}.JPG（CR2 已存 CF 卡）"
+        else:
+            self.note = f"已保存 {res.primary_path.name}"
         self.blind = False
 
         if self.mode == "usb":
@@ -1338,12 +1478,14 @@ class FilmDeskEngine:
 
         if self.mode == "idle":
             self.publish(size=None, focus=[], reason="未连接 USB 相机")
-            time.sleep(0.15)
+            return
+
+        if self.joining:
+            self.publish()
             return
 
         if self.mode == "usb" and not self.target():
             self.publish()
-            time.sleep(0.08)
             return
 
         if self.mode == "usb":
@@ -1566,27 +1708,56 @@ class FilmDeskEngine:
                     time.sleep(min(0.25 * failures, 2.0))
 
                 elapsed = time.monotonic() - loop_start
-                time.sleep(max(0.0, 0.08 - elapsed))
+                min_cycle = 0.15 if self.mode == "idle" else 0.08
+                time.sleep(max(0.0, min_cycle - elapsed))
         finally:
             self.close_camera()
 
     def list_workspace_sessions(self) -> list[dict[str, Any]]:
         return [s.to_dict() for s in list_sessions(self.workspace)]
 
+    def _is_target_joining(self, target: Path) -> bool:
+        if not self.joining or self.joining_folder is None:
+            return False
+        jf = self.joining_folder
+        return jf == target or target in jf.parents
+
     def delete_workspace_session(self, session_path: str | Path) -> dict[str, str]:
-        """Safely move a session directory to Trash; resets active session state if currently loaded."""
-        if not self.operation_lock.acquire(blocking=False):
-            raise RuntimeError("相机或引擎正在执行操作，请稍后再删除。")
+        """Safely move a session directory to Trash.
+
+        Priority rule:
+        - Historical (inactive) sessions can ALWAYS be deleted immediately, even while LiveView
+          is streaming or another session is active — only an active stitch/export writing inside
+          that exact directory blocks deletion.
+        - For the currently loaded active session, auto-shutter is disarmed immediately and we
+          wait briefly (up to 2.5s) for any in-flight LiveView frame / single capture to finish.
+        """
+        target = Path(session_path).expanduser().resolve()
+        with self.lock:
+            if self._is_target_joining(target):
+                raise RuntimeError("该拍摄组正在执行拼接或导出，请等待当前任务完成后再删除。")
+            is_active = self.out is not None and self.out.resolve() == target
+
+        if not is_active:
+            res = delete_session_to_trash(self.workspace, target)
+            self.note = f"已将拍摄组「{res['deleted']}」移入废纸篓。"
+            self.publish()
+            return res
+
+        # Active session: disarm auto-shutter first so no new shot starts, then wait for
+        # any in-flight LiveView frame or active USB transfer to release operation_lock.
+        self.disarm()
+        if not self.operation_lock.acquire(timeout=2.5):
+            raise RuntimeError("当前拍摄组正在执行快门拍摄或 RAW 传输，请等待本张落盘后再删除。")
         try:
             with self.lock:
-                if self.joining or self.packet.get("busy"):
-                    raise RuntimeError("当前正在拍摄、拼接或导出，请稍后再删除。")
-            target = Path(session_path).expanduser().resolve()
-            is_active = self.out is not None and self.out.resolve() == target
-            if is_active:
-                self.disarm()
+                if self._is_target_joining(target):
+                    raise RuntimeError("该拍摄组正在执行拼接或导出，请等待当前任务完成后再删除。")
+                if self.packet.get("busy"):
+                    raise RuntimeError("当前拍摄组正在执行快门拍摄或 RAW 传输，请等待本张落盘后再删除。")
+                still_active = self.out is not None and self.out.resolve() == target
             res = delete_session_to_trash(self.workspace, target)
-            if is_active:
+            if still_active:
                 self.reset_session(
                     str(self.plan.get("fmt", "135")),
                     float(self.plan.get("mm", 18.0)),

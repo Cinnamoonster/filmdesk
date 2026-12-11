@@ -30,6 +30,8 @@ interface StitchPanelProps {
   onOpenDarktable: (styleXmp?: string) => void;
   onExportDarktable: (styleXmp: string) => void;
   onExportXdr: (peakNits: number, negative: boolean) => void;
+  onSyncDeferredRaws: () => void;
+  onImportDeferredRaws: () => void;
 }
 
 const FALLBACK_PRESETS: FilmStockPreset[] = [
@@ -60,6 +62,8 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
   onOpenDarktable,
   onExportDarktable,
   onExportXdr,
+  onSyncDeferredRaws,
+  onImportDeferredRaws,
 }) => {
   const [styleXmp, setStyleXmp] = useState("");
   const [peakNits, setPeakNits] = useState(1000);
@@ -221,6 +225,31 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
           <div className="muted" style={{ marginBottom: 10 }}>
             SIFT + Kabsch 全局最小二乘刚体平差 + Lanczos4 流式羽化融合。
           </div>
+          {(packet.pending_raw_count ?? 0) > 0 && (
+            <div className="note-box" style={{ marginBottom: 10, fontSize: 12 }}>
+              <div>
+                本组尚有 <strong className="mono">{packet.pending_raw_count}</strong> 个 CR2 原片暂存 CF 卡（连接相机点下方拼接会自动先批量回传，或用读卡器秒拷）：
+              </div>
+              <div className="form-grid" style={{ marginTop: 6 }}>
+                <button
+                  type="button"
+                  disabled={lock || packet.mode !== "usb"}
+                  style={{ fontSize: 11.5, padding: "5px 8px" }}
+                  onClick={onSyncDeferredRaws}
+                >
+                  USB 批量拉取 CR2
+                </button>
+                <button
+                  type="button"
+                  disabled={lock}
+                  style={{ fontSize: 11.5, padding: "5px 8px" }}
+                  onClick={onImportDeferredRaws}
+                >
+                  读卡器目录导入…
+                </button>
+              </div>
+            </div>
+          )}
           <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
             <button
               className={hasBrackets ? "accent" : "primary"}

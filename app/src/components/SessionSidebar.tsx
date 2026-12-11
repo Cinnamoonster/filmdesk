@@ -283,7 +283,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
                     <button
                       className="ghost"
                       style={{ padding: "4px 7px", fontSize: 11.5, color: "var(--danger)" }}
-                      disabled={lock}
+                      disabled={Boolean(isActive && packet?.busy)}
                       onClick={() => onDeleteSession(s)}
                       title="移入废纸篓（可在系统废纸篓找回）"
                     >

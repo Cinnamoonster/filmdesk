@@ -210,6 +210,8 @@ export interface EnginePacket {
   darktable_preset?: string;
   auto_grade_darktable?: boolean;
   auto_open_darktable?: boolean;
+  defer_raw?: boolean;
+  pending_raw_count?: number;
   tolerance_preset?: string;
   thresholds: Record<string, number>;
   frame_seq?: number;
@@ -251,6 +253,7 @@ export interface SessionSummary {
   has_raw: boolean;
   resumable: boolean;
   warnings: string[];
+  pending_raw_count?: number;
 }
 
 export interface CameraDevice {

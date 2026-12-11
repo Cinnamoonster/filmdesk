@@ -29,6 +29,9 @@ interface ControlPanelProps {
   onRefreshCamera: () => void;
   onSetCameraField: (name: string, value: string) => void;
   onSetPreset: (preset: "strict" | "comfort" | "loose") => void;
+  onToggleDeferRaw: (enabled: boolean) => void;
+  onSyncDeferredRaws: () => void;
+  onImportDeferredRaws: () => void;
   onQuickLinearStitch: () => void;
   onGoToStitch: () => void;
 }
@@ -50,6 +53,9 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   onRefreshCamera,
   onSetCameraField,
   onSetPreset,
+  onToggleDeferRaw,
+  onSyncDeferredRaws,
+  onImportDeferredRaws,
   onQuickLinearStitch,
   onGoToStitch,
 }) => {
@@ -262,6 +268,47 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
           />
           拍完第 1 张后自动开启推片自动快门（双手无需离片夹）
         </label>
+
+        {isUsb && isDual && (
+          <label
+            className="row muted"
+            style={{ marginTop: 6, cursor: "pointer", fontSize: 12 }}
+            title="极大降低 5D2 USB 2.0 连续传输负载：拍摄过程只拉取 0EV 预览 JPG，CR2 安全存于 CF 卡并在拼接前统一拉取"
+          >
+            <input
+              type="checkbox"
+              checked={packet.defer_raw ?? true}
+              disabled={busy || joining}
+              onChange={(e) => onToggleDeferRaw(e.target.checked)}
+            />
+            ⚡ 极速防卡模式：拍时仅传 JPG，拍完统一拉 CR2
+          </label>
+        )}
+
+        {(packet.pending_raw_count ?? 0) > 0 && !busy && !joining && (
+          <div className="note-box" style={{ marginTop: 8, padding: "7px 9px", fontSize: 11.5 }}>
+            <div>
+              CF 卡暂存 <strong className="mono">{packet.pending_raw_count}</strong> 个 CR2 原片（点拼接可自动回传，也可手动拉取）：
+            </div>
+            <div className="form-grid" style={{ marginTop: 6 }}>
+              <button
+                type="button"
+                style={{ fontSize: 11.5, padding: "4px 6px" }}
+                disabled={!isUsb}
+                onClick={onSyncDeferredRaws}
+              >
+                从相机拉取 CR2
+              </button>
+              <button
+                type="button"
+                style={{ fontSize: 11.5, padding: "4px 6px" }}
+                onClick={onImportDeferredRaws}
+              >
+                读卡器秒拷导入…
+              </button>
+            </div>
+          </div>
+        )}
 
         {index >= 2 && !busy && !joining && (
           <button

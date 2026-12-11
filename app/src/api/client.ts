@@ -175,6 +175,33 @@ export class FilmDeskClient {
     });
   }
 
+  async syncDeferredRaws(sessionPath?: string): Promise<{
+    ok: boolean;
+    started: boolean;
+    pending: number;
+  }> {
+    return this.request("/api/raws/sync", {
+      method: "POST",
+      body: JSON.stringify({ session_path: sessionPath }),
+    });
+  }
+
+  async importDeferredRawsFromDir(
+    sourceDir: string,
+    sessionPath?: string
+  ): Promise<{
+    ok: boolean;
+    imported: number;
+    remaining: number;
+    files: string[];
+    sessions: SessionSummary[];
+  }> {
+    return this.request("/api/raws/import-dir", {
+      method: "POST",
+      body: JSON.stringify({ source_dir: sourceDir, session_path: sessionPath }),
+    });
+  }
+
   async fetchDevices(): Promise<{ devices: CameraDevice[]; conflicts: ConflictProcess[] }> {
     return this.request("/api/devices");
   }
@@ -279,4 +306,14 @@ export async function openFolderNative(path: string): Promise<void> {
   } else {
     await navigator.clipboard?.writeText(path).catch(() => {});
   }
+}
+
+export async function pickDirectoryNative(title = "选择 CF 读卡器或 DCIM 目录"): Promise<string | null> {
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ directory: true, multiple: false, title });
+    return typeof picked === "string" ? picked : null;
+  }
+  const entered = window.prompt(`${title}（例如 /Volumes/EOS_DIGITAL）：`);
+  return entered && entered.trim() ? entered.trim() : null;
 }

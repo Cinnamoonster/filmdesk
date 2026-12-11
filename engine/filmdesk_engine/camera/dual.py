@@ -144,6 +144,10 @@ def _download_one(cam, gp, remote, stem_path: Path) -> tuple[str, Path]:
     return ext, out
 
 
+class PreReleaseConfirmedError(RuntimeError):
+    """Raised when camera or CF card directory diff explicitly proves 0 files were written."""
+
+
 def _classify_gp_capture_logs(c_logs: list[str]) -> str:
     joined = " | ".join(c_logs)
     low = joined.casefold()
@@ -153,6 +157,8 @@ def _classify_gp_capture_logs(c_logs: list[str]) -> str:
         return " [机身拒绝释放快门：反光板未落下，请确认机身「反光镜预升」已关闭]"
     if "no more memory" in low or "store full" in low:
         return " [机身存储卡空间不足]"
+    if "0x9116" in low or "ptp_check_eos_events" in low or "ptp timeout" in low:
+        return f" [USB 事件读取超时，请检查转接坞/数据线连接 | {joined}]"
     if joined:
         return f" [底层日志: {joined}]"
     return ""
@@ -174,18 +180,55 @@ def is_prerelease_mirror_or_busy(exc: Exception, c_logs: list[str]) -> bool:
     )
 
 
-def capture_pair(
+def is_post_trigger_usb_timeout(exc: Exception, c_logs: list[str], *, trigger_fired: bool) -> bool:
+    """Return True when shutter was already triggered and USB timed out polling EOS events (0x9116)."""
+    code = getattr(exc, "code", None)
+    low = " ".join(c_logs).casefold()
+    if trigger_fired and code in (-7, -10, -34, -52):
+        return True
+    if code in (-7, -10) and (
+        "ptp_check_eos_events" in low
+        or "0x9116" in low
+        or ("canon eos get changes failed" in low and "camera_trigger_canon_eos_capture" not in low)
+    ):
+        return True
+    return False
+
+
+def download_remote_file(cam, gp, folder: str, name: str, out_path: Path) -> Path:
+    """Download one file from camera storage, validate header/magic, and publish atomically."""
+    ext = _normalize_ext(name)
+    if ext not in SUPPORTED_RAW_EXTS and ext != ".JPG":
+        raise ValueError(f"相机返回不受支持的文件类型：{name}")
+    obj = cam.file_get(folder, name, gp.GP_FILE_TYPE_NORMAL)
+    buf = bytes(obj.get_data_and_size())
+    valid = validate_file_bytes(ext, buf)
+    publish_atomic(out_path, buf, valid)
+    return out_path
+
+
+def capture_pair_ex(
     cam,
     gp,
     stem_path: Path,
     timeout: float = 15.0,
     on_progress=None,
     *,
+    exposure_sec: float = 0.0,
+    download_raw: bool = True,
+    download_jpeg: bool = True,
     gp_log_clear=None,
     gp_log_getter=None,
     on_prerelease_recover=None,
-) -> tuple[Path, Path]:
-    """Trigger one shutter and collect matching RAW + JPG from the same folder & file number."""
+    on_post_trigger_usb_recover=None,
+    on_cf_confirmed=None,
+) -> dict[str, object]:
+    """Trigger one shutter, confirm matching RAW + JPG on CF card, and download selected files.
+
+    When cam supports trigger_capture(), avoids libgphoto2's tight 0ms 0x9116 C spin-loop by
+    staying quiet on the USB bus during mechanical exposure + initial CF DMA flush, then polling
+    events at ~5 Hz and waiting until BOTH files finish CF write before starting USB bulk reads.
+    """
     stem_path = Path(stem_path)
     stem_path.parent.mkdir(parents=True, exist_ok=True)
     existing = [
@@ -201,81 +244,204 @@ def capture_pair(
         pass
 
     saved: dict[str, Path] = {}
+    found_remotes: dict[str, object] = {}
     stage = "drain_events"
     prerelease_rejected = False
+    trigger_fired = False
+    use_async_trigger = callable(getattr(cam, "trigger_capture", None))
+    timeout_ev = getattr(gp, "GP_EVENT_TIMEOUT", 0)
+
     try:
-        # Drain stale PTP events before triggering a fresh exposure
-        for _ in range(250):
-            ev_type, _ev_data = cam.wait_for_event(15)
-            if ev_type == getattr(gp, "GP_EVENT_TIMEOUT", 0):
+        # Lightweight pre-trigger drain (libgphoto2 also clears stale EOS events inside trigger_capture)
+        for _ in range(30):
+            ev_type, _ev_data = cam.wait_for_event(10)
+            if ev_type == timeout_ev:
                 break
 
-        stage = "capture"
-        if on_progress:
-            on_progress("快门曝光中")
-        if gp_log_clear is not None:
-            gp_log_clear()
+        folder = ""
+        remote_stem = ""
+        wait_limit = max(float(timeout), float(exposure_sec) + 0.01)
+
         try:
-            first = cam.capture(gp.GP_CAPTURE_IMAGE)
-        except Exception as cap_exc:
-            c_logs = gp_log_getter() if gp_log_getter is not None else []
-            if on_prerelease_recover is not None and is_prerelease_mirror_or_busy(cap_exc, c_logs):
+            if use_async_trigger:
+                stage = "trigger_capture"
                 if on_progress:
-                    on_progress("等待反光板复位后触发快门")
-                on_prerelease_recover()
+                    on_progress("快门曝光中")
+                if gp_log_clear is not None:
+                    gp_log_clear()
+                try:
+                    cam.trigger_capture()
+                except Exception as cap_exc:
+                    c_logs = gp_log_getter() if gp_log_getter is not None else []
+                    if on_prerelease_recover is not None and is_prerelease_mirror_or_busy(cap_exc, c_logs):
+                        if on_progress:
+                            on_progress("等待反光板复位后触发快门")
+                        on_prerelease_recover()
+                        if gp_log_clear is not None:
+                            gp_log_clear()
+                        try:
+                            cam.trigger_capture()
+                        except Exception as retry_exc:
+                            prerelease_rejected = is_prerelease_mirror_or_busy(
+                                retry_exc, gp_log_getter() if gp_log_getter is not None else []
+                            )
+                            raise
+                    else:
+                        prerelease_rejected = is_prerelease_mirror_or_busy(cap_exc, c_logs) or any(
+                            "failed to release" in line.casefold() for line in c_logs
+                        )
+                        raise
+
+                trigger_fired = True
+                # Stay completely silent on USB while shutter is open and DIGIC 4 begins CF DMA write!
+                quiet_s = min(max(0.20, float(exposure_sec) + 0.16), 32.0)
+                time.sleep(quiet_s)
+
+                stage = "wait_cf_events"
+                deadline = time.monotonic() + wait_limit
+                while time.monotonic() < deadline:
+                    typ, item = cam.wait_for_event(160)
+                    if typ == timeout_ev:
+                        time.sleep(0.05)
+                        continue
+                    if typ != gp.GP_EVENT_FILE_ADDED or item is None:
+                        continue
+                    item_folder = str(item.folder)
+                    item_name = str(item.name)
+                    item_ext = _normalize_ext(item_name)
+                    if item_ext not in SUPPORTED_RAW_EXTS and item_ext != ".JPG":
+                        continue
+                    item_stem = Path(item_name).stem.casefold()
+                    if not remote_stem:
+                        folder = item_folder
+                        remote_stem = item_stem
+                        found_remotes[item_ext] = item
+                    elif item_folder == folder and item_stem == remote_stem and item_ext not in found_remotes:
+                        found_remotes[item_ext] = item
+                    raw_rem = next((r for e, r in found_remotes.items() if e in SUPPORTED_RAW_EXTS), None)
+                    jpg_rem = found_remotes.get(".JPG")
+                    if raw_rem is not None and jpg_rem is not None:
+                        break
+            else:
+                # Legacy synchronous capture path (used by non-trigger backends / unit-test mocks)
+                stage = "capture"
+                if on_progress:
+                    on_progress("快门曝光中")
                 if gp_log_clear is not None:
                     gp_log_clear()
                 try:
                     first = cam.capture(gp.GP_CAPTURE_IMAGE)
-                except Exception as retry_exc:
-                    retry_logs = gp_log_getter() if gp_log_getter is not None else []
-                    prerelease_rejected = is_prerelease_mirror_or_busy(retry_exc, retry_logs)
-                    raise
-            else:
-                prerelease_rejected = is_prerelease_mirror_or_busy(cap_exc, c_logs) or any(
-                    "failed to release" in line.casefold() for line in c_logs
-                )
+                except Exception as cap_exc:
+                    c_logs = gp_log_getter() if gp_log_getter is not None else []
+                    if on_prerelease_recover is not None and is_prerelease_mirror_or_busy(cap_exc, c_logs):
+                        if on_progress:
+                            on_progress("等待反光板复位后触发快门")
+                        on_prerelease_recover()
+                        if gp_log_clear is not None:
+                            gp_log_clear()
+                        try:
+                            first = cam.capture(gp.GP_CAPTURE_IMAGE)
+                        except Exception as retry_exc:
+                            prerelease_rejected = is_prerelease_mirror_or_busy(
+                                retry_exc, gp_log_getter() if gp_log_getter is not None else []
+                            )
+                            raise
+                    else:
+                        prerelease_rejected = is_prerelease_mirror_or_busy(cap_exc, c_logs) or any(
+                            "failed to release" in line.casefold() for line in c_logs
+                        )
+                        raise
+
+                trigger_fired = True
+                folder, first_name = str(first.folder), str(first.name)
+                remote_stem = Path(first_name).stem.casefold()
+                first_ext = _normalize_ext(first_name)
+                found_remotes[first_ext] = first
+                # For legacy mocks where events may depend on downloading first or immediate wait:
+                if (first_ext == ".JPG" and download_jpeg) or (first_ext in SUPPORTED_RAW_EXTS and download_raw):
+                    stage = f"download_first({folder}/{first_name})"
+                    if on_progress:
+                        on_progress(f"回传文件 ({first_ext})")
+                    ext1, path1 = _download_one(cam, gp, first, stem_path)
+                    saved[ext1] = path1
+
+                stage = "wait_second_event"
+                deadline = time.monotonic() + wait_limit
+                while time.monotonic() < deadline:
+                    typ, item = cam.wait_for_event(180)
+                    if typ != gp.GP_EVENT_FILE_ADDED or item is None:
+                        continue
+                    if (
+                        str(item.folder) != folder
+                        or Path(item.name).stem.casefold() != remote_stem
+                        or str(item.name).casefold() == first_name.casefold()
+                    ):
+                        continue
+                    ext2 = _normalize_ext(item.name)
+                    if ext2 in found_remotes or (ext2 != ".JPG" and ext2 not in SUPPORTED_RAW_EXTS):
+                        continue
+                    found_remotes[ext2] = item
+                    break
+
+            raw_rem = next((r for e, r in found_remotes.items() if e in SUPPORTED_RAW_EXTS), None)
+            jpg_rem = found_remotes.get(".JPG")
+            if raw_rem is None or jpg_rem is None:
+                raise TimeoutError(f"等待同目录同编号的双文件落卡超时（{wait_limit:.0f}s）")
+        except Exception as wait_exc:
+            c_logs = gp_log_getter() if gp_log_getter is not None else []
+            can_self_heal = on_post_trigger_usb_recover is not None and (
+                isinstance(wait_exc, TimeoutError)
+                or is_post_trigger_usb_timeout(wait_exc, c_logs, trigger_fired=trigger_fired)
+            )
+            if not can_self_heal:
                 raise
-        folder, name = str(first.folder), str(first.name)
-        remote_stem = Path(name).stem.casefold()
-        stage = f"download_first({folder}/{name})"
-        if on_progress:
-            on_progress(f"回传文件 1/2 ({Path(name).suffix.upper()})")
-        ext1, path1 = _download_one(cam, gp, first, stem_path)
-        saved[ext1] = path1
-
-        stage = "wait_second_event"
-        wait_limit = max(float(timeout), 18.0)
-        deadline = time.monotonic() + wait_limit
-        while time.monotonic() < deadline:
-            typ, item = cam.wait_for_event(180)
-            if typ != gp.GP_EVENT_FILE_ADDED or item is None:
-                continue
-            if (
-                str(item.folder) != folder
-                or Path(item.name).stem.casefold() != remote_stem
-                or str(item.name).casefold() == name.casefold()
-            ):
-                continue
-            ext2 = _normalize_ext(item.name)
-            if ext2 in saved or (ext2 != ".JPG" and ext2 not in SUPPORTED_RAW_EXTS):
-                continue
-            stage = f"download_second({item.folder}/{item.name})"
+            stage = "usb_cf_self_heal"
             if on_progress:
-                on_progress(f"回传文件 2/2 ({ext2})")
-            ext2, path2 = _download_one(cam, gp, item, stem_path)
-            saved[ext2] = path2
-            raw_path = next((p for e, p in saved.items() if e in SUPPORTED_RAW_EXTS), None)
-            jpg_path = saved.get(".JPG")
-            if raw_path and jpg_path:
-                # Drain trailing EOS property/CF-status events so consecutive bracket shots stay clean
-                for _ in range(60):
-                    ev_t, _ = cam.wait_for_event(15)
-                    if ev_t == getattr(gp, "GP_EVENT_TIMEOUT", 0):
-                        break
-                return raw_path, jpg_path
+                on_progress("USB 响应超时，正在重连并从 CF 卡核实寻回成片…")
+            cam, raw_rem, jpg_rem = on_post_trigger_usb_recover(exposure_sec)
+            folder = str(raw_rem.folder)
+            found_remotes[_normalize_ext(str(raw_rem.name))] = raw_rem
+            found_remotes[".JPG"] = jpg_rem
 
-        raise TimeoutError(f"等待同目录同编号的第二个文件超时（{wait_limit:.0f}s）")
+        raw_ext = _normalize_ext(str(raw_rem.name))
+        raw_name = str(raw_rem.name)
+        jpg_name = str(jpg_rem.name)
+        if on_cf_confirmed is not None:
+            on_cf_confirmed(folder, raw_name, jpg_name)
+
+        jpg_out = stem_path.with_suffix(".JPG")
+        raw_out = stem_path.with_suffix(raw_ext)
+
+        if download_jpeg and ".JPG" not in saved:
+            stage = f"download_jpeg({folder}/{jpg_name})"
+            if on_progress:
+                on_progress("回传预览 JPG" if not download_raw else "回传文件 (.JPG)")
+            _, path_j = _download_one(cam, gp, jpg_rem, stem_path)
+            saved[".JPG"] = path_j
+
+        if download_raw and raw_ext not in saved:
+            stage = f"download_raw({folder}/{raw_name})"
+            if on_progress:
+                on_progress(f"回传原片 ({raw_ext})")
+            _, path_r = _download_one(cam, gp, raw_rem, stem_path)
+            saved[raw_ext] = path_r
+
+        # Brief trailing event drain
+        for _ in range(25):
+            ev_t, _ = cam.wait_for_event(10)
+            if ev_t == timeout_ev:
+                break
+
+        return {
+            "raw_path": saved.get(raw_ext, raw_out),
+            "jpg_path": saved.get(".JPG") if download_jpeg else None,
+            "raw_pending": not download_raw,
+            "remote_folder": folder,
+            "remote_raw": raw_name,
+            "remote_jpeg": jpg_name,
+        }
+    except PreReleaseConfirmedError:
+        raise
     except Exception as exc:
         code = getattr(exc, "code", None)
         c_logs = gp_log_getter() if gp_log_getter is not None else []
@@ -295,3 +461,33 @@ def capture_pair(
             f"双文件未收齐。已请求一次快门，本地已保存 {state}。{detail}。"
             "请核对存储卡与本组目录，程序未重拍。"
         ) from exc
+
+
+def capture_pair(
+    cam,
+    gp,
+    stem_path: Path,
+    timeout: float = 15.0,
+    on_progress=None,
+    *,
+    gp_log_clear=None,
+    gp_log_getter=None,
+    on_prerelease_recover=None,
+) -> tuple[Path, Path]:
+    """Trigger one shutter and download both matching RAW + JPG files."""
+    info = capture_pair_ex(
+        cam,
+        gp,
+        stem_path,
+        timeout=timeout,
+        on_progress=on_progress,
+        download_raw=True,
+        download_jpeg=True,
+        gp_log_clear=gp_log_clear,
+        gp_log_getter=gp_log_getter,
+        on_prerelease_recover=on_prerelease_recover,
+    )
+    raw_p = info["raw_path"]
+    jpg_p = info["jpg_path"]
+    assert isinstance(raw_p, Path) and isinstance(jpg_p, Path)
+    return raw_p, jpg_p

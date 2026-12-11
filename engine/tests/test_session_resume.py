@@ -124,3 +124,45 @@ def test_safe_trash_delete_session_and_guards(tmp_path: Path):
         assert (Path(body["trashed_to"]) / "plan.json").is_file()
         assert eng.out is None
         assert eng.history == []
+
+
+def test_delete_priority_never_blocked_by_liveview_or_idle_loop(tmp_path: Path):
+    eng = FilmDeskEngine(workspace=tmp_path)
+    eng.heartbeat = time.monotonic()
+
+    # Create historical session A
+    eng.handle_command({"cmd": "start", "fmt": "135", "width": 18.0, "name": "OldSessionA"})
+    eng.handle_command({"cmd": "snap"})
+    eng.step()
+    old_a = eng.out
+    assert old_a is not None
+
+    # Create active session B
+    eng.handle_command({"cmd": "start", "fmt": "135", "width": 18.0, "name": "ActiveSessionB"})
+    eng.handle_command({"cmd": "snap"})
+    eng.step()
+    active_b = eng.out
+    assert active_b is not None and active_b != old_a
+
+    # 1. Even while operation_lock is held (e.g. LiveView frame / camera busy),
+    #    deleting an INACTIVE historical session A must succeed immediately!
+    with eng.operation_lock:
+        res = eng.delete_workspace_session(old_a)
+        assert res["deleted"] == old_a.name
+        assert not old_a.exists()
+
+    # 2. If session B is actively being stitched/exported, deleting B itself is blocked
+    eng.joining = True
+    eng.joining_folder = active_b
+    try:
+        with pytest.raises(RuntimeError, match="正在执行拼接或导出"):
+            eng.delete_workspace_session(active_b)
+    finally:
+        eng.joining = False
+        eng.joining_folder = None
+
+    # 3. Once not stitching, deleting active session B succeeds cleanly and resets state
+    res_b = eng.delete_workspace_session(active_b)
+    assert res_b["deleted"] == active_b.name
+    assert not active_b.exists()
+    assert eng.out is None
