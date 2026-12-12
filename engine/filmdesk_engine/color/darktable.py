@@ -313,34 +313,40 @@ def estimate_negadoctor_params(
     )
     dmin = np.clip(dmin_raw, 1e-4, 64.0)
 
-    # 2. Compute optical density D = log10(Dmin / I) across film pixels.
-    # Darktable negadoctor operates in ~3x log10 scene-referred range on linear 16-bit TIFFs,
-    # so scale D_max accordingly to preserve full highlight texture.
+    # 2. Compute optical density D = log10(Dmin / I) inside the central 15%..85% photo core
+    #    so opaque film-holder borders never inflate D_max or skew highlight white balance.
+    core_box = np.zeros((sh, sw), dtype=bool)
+    cy0, cy1 = int(sh * 0.15), max(int(sh * 0.15) + 1, int(sh * 0.85))
+    cx0, cx1 = int(sw * 0.15), max(int(sw * 0.15) + 1, int(sw * 0.85))
+    core_box[cy0:cy1, cx0:cx1] = True
+    core_mask = core_box & film_mask
+    if int(core_mask.sum()) < 100:
+        core_mask = film_mask
+
     trans = np.clip(sub / dmin[None, None, :], 1e-5, 1.5)
     density = -np.log10(trans)
 
-    p_hi = np.array([float(np.percentile(density[:, :, c][film_mask], 98.5)) for c in range(3)], dtype=np.float32)
-    p_lo = np.array([float(np.percentile(density[:, :, c][film_mask], 5.0)) for c in range(3)], dtype=np.float32)
+    p_hi = np.array([float(np.percentile(density[:, :, c][core_mask], 98.5)) for c in range(3)], dtype=np.float32)
+    p_lo = np.array([float(np.percentile(density[:, :, c][core_mask], 5.0)) for c in range(3)], dtype=np.float32)
     p_hi = np.maximum(p_hi, 0.15)
 
-    d_max = float(np.clip(float(np.mean(p_hi)) * 2.95 * float(preset["dmax_mult"]), 0.95, 4.5))
+    d_max = float(np.clip(float(np.mean(p_hi)) * 2.55 * float(preset["dmax_mult"]), 0.95, 4.5))
 
     if preset["film_stock"] == 0:
         # B&W negative: neutral monochrome balance
         wb_high = np.array([1.0, 1.0, 1.0], dtype=np.float32)
         wb_low = np.array([1.0, 1.0, 1.0], dtype=np.float32)
     else:
-        # 3. Auto highlight neutralization: equalize 98.5th-percentile density across R/G/B
-        wb_hi_auto = float(np.mean(p_hi)) / p_hi
-        wb_hi_auto /= float(np.mean(wb_hi_auto))
-        wb_hi_auto = np.clip(wb_hi_auto, 0.70, 1.45)
+        # 3. Gentle highlight trim: negadoctor already divides by Dmin internally, and wb_high
+        #    acts as a linear display-RGB multiplier, so keep auto trim damped to avoid sepia casts.
+        raw_ratio = float(np.mean(p_hi)) / p_hi
+        raw_ratio /= float(np.mean(raw_ratio))
+        wb_hi_auto = np.clip(1.0 + 0.25 * (raw_ratio - 1.0), 0.92, 1.08)
         wb_high = np.clip(wb_hi_auto * np.array(preset["wb_high_bias"], dtype=np.float32), 0.25, 2.0)
 
         # 4. Subtle shadow cast neutralization (prevents cool/blue muddy shadows)
-        # In negative density, higher p_lo means brighter positive shadow -> scale down gently;
-        # lower p_lo means darker shadow -> lift gently.
         lo_diff = float(np.mean(p_lo)) - p_lo
-        wb_lo_auto = np.clip(1.0 + lo_diff * 0.45, 0.88, 1.14)
+        wb_lo_auto = np.clip(1.0 + lo_diff * 0.28, 0.92, 1.08)
         wb_low = np.clip(wb_lo_auto * np.array(preset["wb_low_bias"], dtype=np.float32), 0.25, 2.0)
 
     params_hex = pack_negadoctor_params(

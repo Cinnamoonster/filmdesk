@@ -77,6 +77,62 @@ def export_xdr_avif(xdr_png: str | Path, out_avif: str | Path | None = None) -> 
     return target
 
 
+def _detect_holder_border_mask(
+    sample: np.ndarray,
+    non_empty: np.ndarray,
+    core_p005: np.ndarray,
+) -> np.ndarray | None:
+    """Detect an opaque physical film-holder frame connected to the outer mosaic boundary.
+
+    On real negative scans, the black plastic holder outside the film frame has near-zero
+    transmission (10-40x darker than the brightest highlight inside the actual photograph).
+    Without masking, negative inversion turns that plastic border into a 1000-nit white glare.
+    """
+    sh, sw = sample.shape[:2]
+    if sh < 32 or sw < 32:
+        return None
+    # Threshold strictly below 45% of the minimum (densest highlight) transmission in the photo core
+    thr = np.minimum(core_p005 * 0.45, 0.075)
+    if np.all(thr <= 1e-4):
+        return None
+    cand = non_empty & np.all(sample < thr[None, None, :], axis=-1)
+    if not cand.any():
+        return None
+
+    # Only activate when the outer 4% perimeter has substantial opaque holder coverage (>8%)
+    by = max(1, int(sh * 0.04))
+    bx = max(1, int(sw * 0.04))
+    perim = np.zeros((sh, sw), dtype=bool)
+    perim[:by, :] = perim[-by:, :] = perim[:, :bx] = perim[:, -bx:] = True
+    perim_non_empty = perim & non_empty
+    if int(perim_non_empty.sum()) < 32:
+        return None
+    if float((cand & perim).sum()) / float(perim_non_empty.sum()) < 0.08:
+        return None
+
+    # Keep only components 8-connected to the outer perimeter (or empty-canvas boundary)
+    empty_dilated = cv.dilate((~non_empty).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    seeds = cand & (perim | empty_dilated)
+    if not seeds.any():
+        return None
+    num_labels, labels = cv.connectedComponents(cand.astype(np.uint8), connectivity=8)
+    if num_labels <= 1:
+        return None
+    seed_ids = np.unique(labels[seeds])
+    seed_ids = seed_ids[seed_ids > 0]
+    if seed_ids.size == 0:
+        return None
+    holder = np.isin(labels, seed_ids)
+    # Absorb the beveled/soft-focus inner lip of the plastic film holder, but never intrude into core
+    lip_px = max(3, int(round(min(sh, sw) * 0.010)))
+    holder_u8 = cv.morphologyEx(holder.astype(np.uint8) * 255, cv.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    holder_u8 = cv.dilate(holder_u8, cv.getStructuringElement(cv.MORPH_ELLIPSE, (lip_px * 2 + 1, lip_px * 2 + 1)))
+    holder_u8[int(sh * 0.16) : int(sh * 0.84), int(sw * 0.16) : int(sw * 0.84)] = 0
+    blur_k = max(9, (lip_px | 1) * 2 + 1)
+    keep_weight = 1.0 - (cv.GaussianBlur(holder_u8.astype(np.float32), (blur_k, blur_k), lip_px * 0.6) / 255.0)
+    return np.clip(keep_weight, 0.0, 1.0)
+
+
 def export_xdr_pq_png(
     mosaic_tif: str | Path,
     out_png: str | Path | None = None,
@@ -84,11 +140,12 @@ def export_xdr_pq_png(
     paper_white_nits: float = 203.0,
     negative: bool = True,
 ) -> dict:
-    """Render HDR with 90th-percentile paper white and a smooth highlight shoulder.
+    """Render HDR with per-channel C-41 density neutralization, core paper-white anchor, and smooth highlight shoulder.
 
     Float TIFF values are relative linear light (uint16 is divided by 65535).
-    Negative film uses (Dmin / transmission)**1.5; empty canvas remains black.
-    Positive input uses 1.0 as paper white. No gamma is applied before inversion.
+    Negative film neutralizes orange base Dmin and per-channel C-41 dye contrast slopes inside
+    the central photograph core so film-holder borders never crush midtones or cause blue casts.
+    Positive input uses 1.0 as paper white.
     """
     peak_nits, paper_white_nits = float(peak_nits), float(paper_white_nits)
     _validate_luminance(peak_nits, paper_white_nits)
@@ -108,33 +165,84 @@ def export_xdr_pq_png(
     if not np.isfinite(sample).all() or np.any(sample < 0):
         raise ValueError("线性 TIFF 含负值、NaN 或无穷值。")
     # Exclude empty canvas and clipped light-table pixels from film-base estimation.
-    # For uint16/normalized [0..1] data, 0.96 excludes saturated bare lamp; for float32 HDR
-    # normalized to 0 EV where -EV brackets recover radiance > 1.0, scale ceiling with peak.
     sample_peak = float(sample.max()) if sample.size else 1.0
     hi_cap = 0.96 if sample_peak <= 1.05 else sample_peak * 0.96
     non_empty = sample.max(axis=-1) > 1e-5
     valid = non_empty & (sample.max(axis=-1) <= hi_cap)
     if negative and not valid.any() and non_empty.any() and sample_peak > 1.05:
         valid = non_empty
+
     dmin = np.ones(3, dtype=np.float32)
+    d_floor = np.zeros(3, dtype=np.float32)
+    ch_gamma = np.full(3, _GAMMA_FILM, dtype=np.float32)
     anchor = 1.0
+    holder_keep_sub: np.ndarray | None = None
+
     if negative:
         if not valid.any():
             raise ValueError("没有可用于估计片基的有效画幅（全黑或灯板触顶）。")
-        dmin = np.percentile(sample[valid], 98, axis=0).astype(np.float32)
-        sample_scene = (dmin / np.maximum(sample[valid], 1e-5)) ** _GAMMA_FILM
-        sample_scene = sample_scene @ _SRGB_TO_2020.T
-        anchor = max(float(np.percentile(sample_scene @ _LUMA_2020, 90)), 1e-8)
+        # 1. Dmin from full unclipped film area (captures clear orange film rebate & deep shadows)
+        dmin = np.percentile(sample[valid], 98.5, axis=0).astype(np.float32)
+        dmin = np.maximum(dmin, 1e-5)
 
+        # 2. Restrict tone & color-slope anchoring to central 15%..85% photo core so opaque
+        #    film-holder borders never hijack white balance or crush photo midtones.
+        sh, sw = sample.shape[:2]
+        core_box = np.zeros((sh, sw), dtype=bool)
+        y0, y1 = int(sh * 0.15), max(int(sh * 0.15) + 1, int(sh * 0.85))
+        x0, x1 = int(sw * 0.15), max(int(sw * 0.15) + 1, int(sw * 0.85))
+        core_box[y0:y1, x0:x1] = True
+        core_mask = core_box & valid
+        if int(core_mask.sum()) < 64:
+            core_mask = valid
+
+        core_px = sample[core_mask]
+        core_p005 = np.percentile(core_px, 0.5, axis=0).astype(np.float32)
+        holder_keep_sub = _detect_holder_border_mask(sample, non_empty, core_p005)
+
+        core_density = np.maximum(0.0, -np.log10(np.clip(core_px / dmin[None, :], 1e-5, 2.0)))
+        d_lo = np.percentile(core_density, 2.0, axis=0).astype(np.float32)
+        d_hi = np.percentile(core_density, 98.5, axis=0).astype(np.float32)
+        spans = np.maximum(d_hi - d_lo, 0.12)
+        mean_span = float(np.mean(spans))
+        # Equalize C-41 per-channel dye gamma slopes (clamped gently to preserve genuine scene tints)
+        slope_norm = np.clip(mean_span / spans, 0.68, 1.48).astype(np.float32)
+        # Only subtract shadow base-fog offset when noticeable fog exists (>0.03 density)
+        d_floor = np.where(d_lo > 0.03, d_lo * 0.94, 0.0).astype(np.float32)
+        ch_gamma = (1.65 * slope_norm).astype(np.float32)
+
+        adj_core_d = np.maximum(0.0, core_density - d_floor[None, :])
+        sample_scene = np.power(10.0, adj_core_d * ch_gamma[None, :]).astype(np.float32)
+        sample_scene = sample_scene @ _SRGB_TO_2020.T
+        # Anchor 92nd-percentile core photo highlight to paper_white_nits (203 nits)
+        anchor = max(float(np.percentile(sample_scene @ _LUMA_2020, 92)), 1e-8)
+
+    full_h, full_w = img.shape[:2]
     encoded = np.empty(img.shape, dtype=np.uint16)
     max_nits = 0.0
-    for y in range(0, img.shape[0], 128):
-        linear = img[y:y + 128].astype(np.float32) / divisor
+    for y in range(0, full_h, 128):
+        y_end = min(y + 128, full_h)
+        linear = img[y:y_end].astype(np.float32) / divisor
         if not np.isfinite(linear).all() or np.any(linear < 0):
             raise ValueError("线性 TIFF 含负值、NaN 或无穷值。")
         content = linear.max(axis=-1) > 1e-5
-        scene = (dmin / np.maximum(linear, 1e-5)) ** _GAMMA_FILM if negative else linear
-        rgb_nits = (scene @ _SRGB_TO_2020.T) * (paper_white_nits / anchor)
+        if negative:
+            dens = np.maximum(0.0, -np.log10(np.clip(linear / dmin[None, None, :], 1e-5, 2.0)))
+            adj_d = np.maximum(0.0, dens - d_floor[None, None, :])
+            scene = np.power(10.0, adj_d * ch_gamma[None, None, :]).astype(np.float32)
+        else:
+            scene = linear
+        rgb_nits = np.maximum(0.0, (scene @ _SRGB_TO_2020.T) * (paper_white_nits / anchor))
+        if holder_keep_sub is not None:
+            # Upsample soft holder mask for this strip so opaque film-holder frame stays clean darkroom black
+            sy0 = max(0, int(np.floor(y / stride)))
+            sy1 = min(holder_keep_sub.shape[0], int(np.ceil(y_end / stride)) + 1)
+            strip_keep = cv.resize(
+                holder_keep_sub[sy0:sy1],
+                (full_w, y_end - y),
+                interpolation=cv.INTER_LINEAR,
+            )
+            rgb_nits *= strip_keep[..., None]
         # Scale RGB together to preserve chromaticity and avoid per-channel clipping.
         level = rgb_nits.max(axis=-1)
         excess = np.maximum(level - paper_white_nits, 0)
@@ -143,7 +251,7 @@ def export_xdr_pq_png(
         rgb_nits *= (mapped / np.maximum(level, 1e-8))[..., None]
         rgb_nits[~content] = 0
         max_nits = max(max_nits, float(np.max(rgb_nits @ _LUMA_2020)))
-        encoded[y:y + 128] = np.rint(_pq_encode(rgb_nits) * 65535).astype(np.uint16)
+        encoded[y:y_end] = np.rint(_pq_encode(rgb_nits) * 65535).astype(np.uint16)
 
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.xdr-png-', dir=target.parent) as work:

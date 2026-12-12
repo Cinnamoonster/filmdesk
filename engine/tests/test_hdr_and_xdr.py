@@ -499,3 +499,42 @@ def test_hdr_float32_above_unity_dmin_preserved_in_xdr_and_darktable(tmp_path):
     summary_ok = inspect_session(tmp_path)
     assert summary_ok is not None
     assert summary_ok.status == 'stitched'
+
+
+def test_xdr_c41_unequal_dye_slopes_and_opaque_holder_frame(tmp_path):
+    """Real C-41 negative with unequal R/G/B dye gammas and an opaque plastic film-holder border."""
+    h, w = 240, 360
+    # Neutral scene exposure E spanning shadows (0.05) -> midtones (0.35) -> bright clouds (1.8)
+    ex = np.geomspace(0.05, 1.8, w, dtype=np.float32)
+    scene_e = np.broadcast_to(ex[None, :], (h, w))
+    # C-41 orange base Dmin and unequal dye slopes (gamma_R=0.52, gamma_G=0.66, gamma_B=0.84)
+    dmin = np.array([0.86, 0.92, 0.33], dtype=np.float32)
+    gammas = np.array([0.52, 0.66, 0.84], dtype=np.float32)
+    neg = np.empty((h, w, 3), dtype=np.float32)
+    for c in range(3):
+        neg[:, :, c] = dmin[c] * np.power(scene_e / 0.05, -gammas[c])
+
+    # Surround outer 10% perimeter with opaque black plastic film holder (transmission ~0.0035)
+    by, bx = int(h * 0.10), int(w * 0.10)
+    holder_px = np.array([0.0036, 0.0036, 0.0011], dtype=np.float32)
+    neg[:by, :] = holder_px
+    neg[-by:, :] = holder_px
+    neg[:, :bx] = holder_px
+    neg[:, -bx:] = holder_px
+
+    src = tmp_path / 'c41_with_holder.tif'
+    tif.imwrite(src, neg, photometric='rgb')
+    res = xdr.export_xdr_pq_png(src, peak_nits=1000.0)
+    rgb = cv.imread(res['xdr_png'], cv.IMREAD_UNCHANGED)[..., ::-1]
+    nits = _pq_decode(rgb)
+
+    # 1. Opaque plastic film-holder border must be suppressed to darkroom black (NOT 1000-nit glare!)
+    assert float(np.median(nits[:by // 2])) < 1.0
+
+    # 2. Central photograph midtones must be properly exposed (NOT crushed to 2 nits by holder!)
+    core = nits[int(h * 0.20) : int(h * 0.80), int(w * 0.20) : int(w * 0.80)]
+    assert float(np.median(core)) > 25.0
+
+    # 3. High-density clouds inside core must be color-balanced (no 2.3x indigo blue cast!)
+    cloud_patch = nits[h // 2, int(w * 0.82)]
+    assert 0.80 <= float(cloud_patch[2] / max(cloud_patch[0], 1e-3)) <= 1.25
