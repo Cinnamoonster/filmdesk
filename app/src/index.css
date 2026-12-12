@@ -526,10 +526,36 @@ button:focus-visible {
   gap: 12px;
 }
 
+.brand-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.brand-pill {
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.brand-pill.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+
 .preset-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 6px;
+  max-height: 248px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .preset-card {

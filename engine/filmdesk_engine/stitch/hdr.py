@@ -66,6 +66,7 @@ def process_hdr_stitch(
     folder: str | Path,
     notify: Callable[[str], None] = print,
     peak_nits: float = 1000.0,
+    preset_id: str | None = None,
 ) -> dict[str, str]:
     """Decode every bracket, fuse native float32 tiles, stitch, and render HDR PNG."""
     _validate_luminance(float(peak_nits))
@@ -131,7 +132,10 @@ def process_hdr_stitch(
     hdr_mosaic = out / 'mosaic_hdr_linear.tif'
     mosaic.rename(hdr_mosaic)
     notify('32-bit HDR 拼接完成，正在输出 Rec.2020 PQ…')
-    exported = export_xdr_pq_png(hdr_mosaic, peak_nits=peak_nits)
+    try:
+        exported = export_xdr_pq_png(hdr_mosaic, peak_nits=peak_nits, preset_id=preset_id)
+    except TypeError:
+        exported = export_xdr_pq_png(hdr_mosaic, peak_nits=peak_nits)
     if exported.get('avif_error'):
         notify(f"PNG 已完成；可选 AVIF 失败：{exported['avif_error']}")
     return {'hdr_mosaic': str(hdr_mosaic), 'xdr_png': exported['xdr_png'], 'xdr_avif': exported['xdr_avif']}

@@ -139,6 +139,7 @@ def export_xdr_pq_png(
     peak_nits: float = 1000.0,
     paper_white_nits: float = 203.0,
     negative: bool = True,
+    preset_id: str | None = None,
 ) -> dict:
     """Render HDR with per-channel C-41 density neutralization, core paper-white anchor, and smooth highlight shoulder.
 
@@ -177,6 +178,14 @@ def export_xdr_pq_png(
     ch_gamma = np.full(3, _GAMMA_FILM, dtype=np.float32)
     anchor = 1.0
     holder_keep_sub: np.ndarray | None = None
+    preset_cfg = None
+    if negative and preset_id:
+        from .darktable import FILM_STOCK_PRESETS
+        preset_cfg = FILM_STOCK_PRESETS.get(preset_id)
+    is_bw_preset = bool(preset_cfg and int(preset_cfg.get("film_stock", 1)) == 0)
+    wb_hi_bias = np.array(preset_cfg.get("wb_high_bias", (1.0, 1.0, 1.0)), dtype=np.float32) if preset_cfg else np.ones(3, dtype=np.float32)
+    wb_lo_bias = np.array(preset_cfg.get("wb_low_bias", (1.0, 1.0, 1.0)), dtype=np.float32) if preset_cfg else np.ones(3, dtype=np.float32)
+    gamma_scale = float(preset_cfg.get("gamma", 2.05)) / 2.05 if preset_cfg else 1.0
 
     if negative:
         if not valid.any():
@@ -209,10 +218,14 @@ def export_xdr_pq_png(
         slope_norm = np.clip(mean_span / spans, 0.68, 1.48).astype(np.float32)
         # Only subtract shadow base-fog offset when noticeable fog exists (>0.03 density)
         d_floor = np.where(d_lo > 0.03, d_lo * 0.94, 0.0).astype(np.float32)
-        ch_gamma = (1.65 * slope_norm).astype(np.float32)
+        base_g = 1.65 * gamma_scale if preset_cfg else 1.65
+        ch_gamma = (base_g * slope_norm).astype(np.float32)
 
         adj_core_d = np.maximum(0.0, core_density - d_floor[None, :])
         sample_scene = np.power(10.0, adj_core_d * ch_gamma[None, :]).astype(np.float32)
+        if is_bw_preset:
+            mono = sample_scene @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+            sample_scene = np.repeat(mono[:, None], 3, axis=1)
         sample_scene = sample_scene @ _SRGB_TO_2020.T
         # Anchor 92nd-percentile core photo highlight to paper_white_nits (203 nits)
         anchor = max(float(np.percentile(sample_scene @ _LUMA_2020, 92)), 1e-8)
@@ -230,6 +243,14 @@ def export_xdr_pq_png(
             dens = np.maximum(0.0, -np.log10(np.clip(linear / dmin[None, None, :], 1e-5, 2.0)))
             adj_d = np.maximum(0.0, dens - d_floor[None, None, :])
             scene = np.power(10.0, adj_d * ch_gamma[None, None, :]).astype(np.float32)
+            if is_bw_preset:
+                mono = scene @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+                scene = np.repeat(mono[..., None], 3, axis=-1)
+            elif preset_cfg is not None:
+                # Smoothly blend film-stock shadow tint into highlight tint across relative brightness
+                rel_y = np.clip((scene @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)) / anchor, 0.0, 1.0)[..., None]
+                tint = wb_lo_bias[None, None, :] * (1.0 - rel_y) + wb_hi_bias[None, None, :] * rel_y
+                scene = scene * tint
         else:
             scene = linear
         rgb_nits = np.maximum(0.0, (scene @ _SRGB_TO_2020.T) * (paper_white_nits / anchor))

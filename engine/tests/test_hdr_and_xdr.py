@@ -538,3 +538,30 @@ def test_xdr_c41_unequal_dye_slopes_and_opaque_holder_frame(tmp_path):
     # 3. High-density clouds inside core must be color-balanced (no 2.3x indigo blue cast!)
     cloud_patch = nits[h // 2, int(w * 0.82)]
     assert 0.80 <= float(cloud_patch[2] / max(cloud_patch[0], 1e-3)) <= 1.25
+
+
+def test_expanded_film_presets_fuji_c400_and_xdr_preset_sync(tmp_path):
+    from filmdesk_engine.color.darktable import FILM_STOCK_PRESETS, estimate_negadoctor_params, list_film_stock_presets
+
+    presets = list_film_stock_presets()
+    ids = {p['id'] for p in presets}
+    assert len(presets) >= 16
+    for expected in ('fuji_c400', 'fuji_superia_400', 'fuji_pro_400h', 'kodak_ultramax_400', 'cinestill_400d', 'kodak_trix_400'):
+        assert expected in ids
+
+    grad = np.geomspace(0.03, 0.90, 200, dtype=np.float32)
+    neg = np.broadcast_to(grad[None, :, None] * np.array([0.88, 0.92, 0.34], np.float32), (120, 200, 3)).copy()
+    src = tmp_path / 'preset_check.tif'
+    tif.imwrite(src, neg, photometric='rgb')
+
+    for pid in FILM_STOCK_PRESETS:
+        est = estimate_negadoctor_params(src, preset_id=pid)
+        assert len(est['params_hex']) == 152
+
+    res_c400 = xdr.export_xdr_pq_png(src, out_png=tmp_path / 'c400.png', peak_nits=1000.0, preset_id='fuji_c400')
+    res_bw = xdr.export_xdr_pq_png(src, out_png=tmp_path / 'trix.png', peak_nits=1000.0, preset_id='kodak_trix_400')
+    assert Path(res_c400['xdr_png']).is_file()
+    bw_rgb = cv.imread(res_bw['xdr_png'], cv.IMREAD_UNCHANGED)[..., ::-1]
+    # B&W preset XDR output must have identical R == G == B monochrome code values
+    np.testing.assert_allclose(bw_rgb[:, :, 0], bw_rgb[:, :, 1], atol=2)
+    np.testing.assert_allclose(bw_rgb[:, :, 1], bw_rgb[:, :, 2], atol=2)

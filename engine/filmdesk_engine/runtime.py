@@ -679,7 +679,15 @@ class FilmDeskEngine:
                     self._sync_pending_raws_blocking(folder, on_progress)
 
                 if kind == "hdr_stitch":
-                    result = process_hdr_stitch(folder, notify=on_progress, peak_nits=peak_nits)
+                    try:
+                        result = process_hdr_stitch(
+                            folder,
+                            notify=on_progress,
+                            peak_nits=peak_nits,
+                            preset_id=self.darktable_preset,
+                        )
+                    except TypeError:
+                        result = process_hdr_stitch(folder, notify=on_progress, peak_nits=peak_nits)
                     self.last_hdr_mosaic = result['hdr_mosaic']
                     self.last_xdr_png = result['xdr_png']
                     self.last_xdr_avif = result['xdr_avif']
@@ -778,7 +786,12 @@ class FilmDeskEngine:
         finally:
             self.operation_lock.release()
         try:
-            result = export_xdr_pq_png(target, peak_nits=peak_nits, negative=negative)
+            result = export_xdr_pq_png(
+                target,
+                peak_nits=peak_nits,
+                negative=negative,
+                preset_id=self.darktable_preset if negative else None,
+            )
             self.last_xdr_png, self.last_xdr_avif = result['xdr_png'], result['xdr_avif']
             return result
         finally:

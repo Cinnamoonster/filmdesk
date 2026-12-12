@@ -68,6 +68,7 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
   const [styleXmp, setStyleXmp] = useState("");
   const [peakNits, setPeakNits] = useState(1000);
   const [isNegative, setIsNegative] = useState(true);
+  const [brandFilter, setBrandFilter] = useState<"all" | "fuji" | "kodak" | "cine" | "bw">("all");
   if (!packet) return null;
 
   const total = packet.plan?.points?.length ?? 0;
@@ -82,6 +83,11 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
   const presetList = presets.length > 0 ? presets : FALLBACK_PRESETS;
   const currentPresetId = packet.darktable_preset || "auto_color";
   const currentPreset = presetList.find((p) => p.id === currentPresetId) || presetList[0];
+  const filteredPresets = presetList.filter((p) => {
+    if (brandFilter === "all") return true;
+    if (brandFilter === "bw") return p.is_bw || p.brand === "bw";
+    return p.brand === brandFilter;
+  });
 
   return (
     <div className="studio-grid">
@@ -295,8 +301,29 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
             </div>
           )}
 
+          <div className="brand-filter-bar" style={{ marginBottom: 7 }}>
+            {(
+              [
+                ["all", "全部"],
+                ["fuji", "富士 Fuji"],
+                ["kodak", "柯达 Kodak"],
+                ["cine", "电影卷"],
+                ["bw", "黑白"],
+              ] as const
+            ).map(([key, text]) => (
+              <button
+                key={key}
+                type="button"
+                className={`brand-pill ${brandFilter === key ? "active" : ""}`}
+                onClick={() => setBrandFilter(key)}
+              >
+                {text}
+              </button>
+            ))}
+          </div>
+
           <div className="preset-grid" style={{ marginBottom: 8 }}>
-            {presetList.map((p) => (
+            {filteredPresets.map((p) => (
               <button
                 key={p.id}
                 type="button"
@@ -306,7 +333,7 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
               >
                 <strong>{p.short_label}</strong>
                 <span className="muted" style={{ fontSize: 11 }}>
-                  {p.is_bw ? "黑白银盐密度" : "C-41 彩负去橙罩"}
+                  {p.subtitle || (p.is_bw ? "黑白银盐密度" : "C-41 彩负去橙罩")}
                 </span>
               </button>
             ))}
@@ -400,7 +427,7 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
           </div>
 
           <div className="muted" style={{ marginBottom: 8 }}>
-            输出标准 W3C cICP 9/16/0/1 16-bit PQ PNG（及 10-bit AVIF），在 MacBook Pro / Pro Display XDR / iPhone 上直接激发高光峰值尼特。
+            输出标准 W3C cICP 9/16/0/1 16-bit PQ PNG（及 10-bit AVIF），自动同步上方所选胶卷色彩风格（当前：{currentPreset?.short_label || "自动中性"}），在 XDR 屏幕直接激发高光峰值尼特。
           </div>
 
           <div className="spread" style={{ marginBottom: 8 }}>

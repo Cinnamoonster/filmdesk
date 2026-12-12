@@ -295,8 +295,10 @@ export interface DarktableStatus {
 
 export interface FilmStockPreset {
   id: string;
+  brand?: "auto" | "fuji" | "kodak" | "cine" | "bw";
   label: string;
   short_label: string;
+  subtitle?: string;
   description: string;
   is_bw: boolean;
 }
