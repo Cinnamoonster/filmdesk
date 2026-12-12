@@ -14,14 +14,14 @@
   无需死板对齐网格，拍下首张后双手随手推片，实时缩略拼图与未覆盖红色缺口雷达自动引导，停稳即触发快门（亦保留传统蛇形固定网格模式）。
 - **14-bit Bayer RAW + 硬件 EXIF 包围感知测光**
   实时 64-bin RGB 直方图监控；拍摄 1 张不占格校准 RAW 即可直读 14-bit 拜耳通道分位数（`P50 / P92 / P99.9`）与文件头硬件 EXIF 快门时长，区分「单张零削波 ETTR」与「多档 HDR 包围测光」，内置 `0 EV` 纹理保护约束与单调收敛防摇摆锁。
-- **多档软件包围曝光 & 32-bit 浮点线性 HDR 融合**
-  原生驱动 USB 相机（首发认证 **Canon EOS 5D Mark II**）在静止机位自动完成 `3 张 (±1.5 / ±2.0 EV)` 或 `5 张 (±1.5 EV)` 多档快门连拍，针对 DIGIC 缓存写入与 PTP 事件队列专门加固，逐通道剔除暗电流与饱和削波，融合为 `IEEE float32` 32-bit 线性辐射度图块。
-- **SIFT + Kabsch 全局刚体旋正无缝拼接**
-  自动校正手推片夹产生的面内微旋转（`±5°`）与平移，基于全局最小二乘平差与 128 行流式 `Lanczos4` 羽化融合，低内存直出亿级像素 `16-bit uint16` 或 `32-bit float32` 无损线性 TIFF 母版（超大画幅自动切换 BigTIFF）。
-- **Darktable `negadoctor` 零手动后台去色罩与胶卷预设**
-  自动估算胶片橙色片基 `Dmin`、`D_max` 与高暗部白平衡，内置 7 款胶卷预设（自动中性彩负、Kodak Portra、Kodak Gold、Kodak Ektar、Fuji C200/Superia、CineStill 800T、黑白负片），后台静默调用 `darktable-cli` 输出 16-bit 正片 TIFF 与高清预览。
+- **多档软件包围曝光、拍时仅传预览 JPG 与 32-bit 浮点线性 HDR 融合**
+  原生驱动 USB 相机（首发实机认证 **Canon EOS 5D Mark II**）在静止机位自动完成 `3 张 (±1.5 / ±2.0 EV)` 或 `5 张 (±1.5 EV)` 多档快门连拍；默认开启 **Deferred-CR2** 模式（拍摄阶段仅回传 `0 EV` 预览 JPG 提速防掉线，拼接前自动 USB 批量回传或读卡器一键导入 CR2），并融合为 `IEEE float32` 32-bit 线性辐射度图块。
+- **平场暗角校准 & SIFT + Kabsch 全局刚体旋正无缝拼接**
+  支持单张空白灯板平场校准（自动拉平镜头暗角与灯板亮度不均）；自动校正手推片夹产生的面内微旋转（`±5°`）与平移，基于全局最小二乘平差与流式 `Lanczos4` 羽化融合，低内存直出亿级像素 `16-bit uint16` 或 `32-bit float32` 无损线性 TIFF 母版（超大画幅自动切换 BigTIFF）。
+- **比尔-朗伯物理密度域反相引擎 · 三大商用扫描仪内核 & 16 款胶卷预设**
+  直接在对数光密度域执行 3×3 染料去串扰与 RA-4 S 型特征曲线反相，内置 **诺日士 Noritsu HS-1800**、**富士 Frontier SP-3000**（附色度颗粒平滑）与 **哈苏 Flextight X5 归档** 三大扫描仪内核，叠加 **16 款胶卷预设**（Fuji C400 / Superia 400 / C200 / Pro 400H / Natura 1600、Kodak Portra 400/800 / Gold 200 / UltraMax 400 / ColorPlus / Ektar 100、CineStill 400D/800T、Ilford HP5 / Tri-X 等）；支持**整卷片基锁定（Roll-Lock Dmin）**、**药膜面水平镜像回正**、**一键自动紧贴画框裁切**与 **46ms 暗房三滑块（曝光 / 色温 / 色调）实时微调**，同时保留 Darktable GUI 手动精修入口。
 - **Apple XDR 真 HDR 显示交付（Rec.2020 · PQ ST 2084）**
-  直出注入标准 W3C PNGv3 `cICP (9/16/0/1)` + `cLLI` + `mDCV` 元数据的 16-bit Rec.2020 PQ PNG（以及可选 10-bit PQ AVIF），在 MacBook Pro / Pro Display XDR / iPhone 上直接激发 600–1600 nit 硬件高光动态。
+  共享同一套物理密度域反相、扫描仪内核、自动裁切与暗房微调参数，直出注入标准 W3C PNGv3 `cICP (9/16/0/1)` + `cLLI` + `mDCV` 元数据的 16-bit Rec.2020 PQ PNG（以及可选 10-bit PQ AVIF），在 MacBook Pro / Pro Display XDR / iPhone 上直接激发 600–1600 nit 硬件高光动态。
 - **三阶段暗房工作台与原片安全铁律**
   `① 定标与测光` → `② 推片采集` → `③ 拼接 · 调色 · XDR` 引导式界面；支持「拍完首张自动开启推片快门」「同卷下一格一键连扫」「断点续拍」以及「安全移入系统废纸篓」。
 
@@ -38,10 +38,10 @@ filmdesk/
 │   │   ├── camera/              # libgphoto2 联机后端、双格式原子配对下载、多档快门包围控制
 │   │   ├── vision/              # 齿孔倍率定标、Bayer RAW/EXIF 测光、ORB 追踪、缺口覆盖雷达
 │   │   ├── stitch/              # 线性 RAW 解码、多曝光线性辐射融合、SIFT+Kabsch 刚体流式拼接
-│   │   ├── color/               # Darktable negadoctor XMP 自动生成与 CLI 出片、Rec.2020 PQ XDR 编码
+│   │   ├── color/               # 比尔-朗伯物理密度域反相、三大扫描仪内核、Darktable 精修与 Rec.2020 PQ XDR
 │   │   ├── runtime.py           # 单持有者状态机、安全门禁与会话生命周期管理
 │   │   └── server.py            # 本地回环 FastAPI + WebSocket 实时推流服务
-│   └── tests/                   # 60+ 项无硬件单元测试与端到端回归测试
+│   └── tests/                   # 104 项无硬件单元测试与端到端回归测试
 └── app/                         # Tauri 2 (Rust) + React 19 + TypeScript 独立桌面应用
     ├── src/                     # 三阶段暗房工作台、实时取景防抖 HUD、缺口雷达与正片检视灯箱
     └── src-tauri/               # Rust Sidecar 进程守护、stdin/SIGTERM 优雅释放 USB、原生文件管理
@@ -119,6 +119,24 @@ npm run tauri build
 2. **绝不删除相机存储卡文件**：全程不调用 `file_delete`，相机 CF/SD 卡始终保留完整硬件备份。
 3. **原子写盘与无损留底**：所有原片经临时 `.part` + `fsync` + 魔数校验后原子发布；退回补拍（`retake-*`）、中断残缺包围（`incomplete-*`）与删除历史组（移入系统废纸篓）均不直接抹除字节。
 4. **零遥测纯本地回环**：Sidecar 仅绑定 `127.0.0.1` 随机端口与一次性鉴权 Token；只读体检报告通过白名单自动剥离机身序列号、机主与版权信息。
+
+---
+
+## 🤝 参与贡献（欢迎共建更多机型、胶卷与扫描仪标定）
+
+FilmDesk Studio 目前已完成 **Canon EOS 5D Mark II** 与主流 C-41 / 黑白卷的端到端实机验证。**非常欢迎各位胶片玩家与开发者提交 PR 或 Issue，一起扩展以下方向：**
+
+1. **适配更多翻拍机身（Sony A7 / Nikon Z / Canon EOS R / Fujifilm X / M43 等）**
+   - 传感器尺寸与机身白名单配置：[engine/filmdesk_engine/config.py](engine/filmdesk_engine/config.py)
+   - `libgphoto2` 实时取景 / 快门包围 / Deferred-RAW 适配：[engine/filmdesk_engine/camera/gphoto.py](engine/filmdesk_engine/camera/gphoto.py)
+   - 提交新机型时，附带一份 `PYTHONPATH=. .venv/bin/python main.py probe` 的脱敏体检输出即可快速定位差异。
+2. **补充更多胶卷预设与商用扫描仪色彩标定**
+   - 胶卷乳剂预设表（`FILM_STOCK_PRESETS`）：[engine/filmdesk_engine/color/darktable.py](engine/filmdesk_engine/color/darktable.py)
+   - 扫描仪密度域解串扰矩阵与 RA-4 曲线（`SCANNER_PROFILES`）：[engine/filmdesk_engine/color/density_engine.py](engine/filmdesk_engine/color/density_engine.py)
+   - 特别欢迎提供「**翻拍线性 RAW + 诺日士 HS-1800 / 富士 SP-3000 / 哈苏 Flextight X5 实扫同图配对**」样本，用于继续打磨各卷种的物理密度域解串扰精度（如 Kodak Vision3 50D/250D/500T、Ektachrome E100、Lomo、Phoenix 200 等）。
+3. **提交 PR 前请确认**
+   - 运行 `cd engine && PYTHONPATH=. .venv/bin/pytest -q` 与 `cd app && npm run build` 全部通过；
+   - 严守上方「数据安全设计铁律」（绝不自动重拍、绝不删除相机卡文件）。
 
 ---
 
