@@ -217,6 +217,10 @@ def export_xdr_pq_png(
     scanner_profile: str = "noritsu_hs1800",
     flip_horizontal: bool = False,
     locked_dmin: list[float] | tuple[float, float, float] | None = None,
+    exposure_ev: float = 0.0,
+    warmth: float = 0.0,
+    tint: float = 0.0,
+    auto_crop: bool = False,
 ) -> dict:
     """Render HDR using shared Beer-Lambert density-domain unmixing, core paper-white anchor, and smooth highlight shoulder.
 
@@ -225,6 +229,11 @@ def export_xdr_pq_png(
     (matching Noritsu HS-1800 / Frontier SP-3000 / Flextight X5 profiles) so film-holder borders
     never crush midtones or cause yellow/blue casts. Positive input uses 1.0 as paper white.
     """
+    from .density_engine import (
+        _adjust_positive, analyze_density_params, clamp_adjustments, compute_auto_crop_box, invert_linear_strip,
+    )
+
+    controls = clamp_adjustments(exposure_ev, warmth, tint)
     peak_nits, paper_white_nits = float(peak_nits), float(paper_white_nits)
     _validate_luminance(peak_nits, paper_white_nits)
     source = Path(mosaic_tif).expanduser().resolve()
@@ -239,6 +248,9 @@ def export_xdr_pq_png(
         img = tif.memmap(source, mode='r') if page.is_memmappable else page.asarray()
     divisor = 65535.0 if img.dtype.kind == 'u' else 1.0
     stride = max(1, int(np.ceil(np.sqrt(img.shape[0] * img.shape[1] / 1_000_000))))
+    if auto_crop and negative:
+        # Use the same mask grid as SDR so both exports get identical frame bounds.
+        stride = max(1, img.shape[1] // 1600)
     sample = img[::stride, ::stride].astype(np.float32) / divisor
     if not np.isfinite(sample).all() or np.any(sample < 0):
         raise ValueError("线性 TIFF 含负值、NaN 或无穷值。")
@@ -259,7 +271,6 @@ def export_xdr_pq_png(
         if not valid.any():
             raise ValueError("没有可用于估计片基的有效画幅（全黑或灯板触顶）。")
         from .darktable import FILM_STOCK_PRESETS
-        from .density_engine import analyze_density_params, invert_linear_strip
 
         preset_cfg = FILM_STOCK_PRESETS.get(preset_id) if preset_id else None
         dens_params = analyze_density_params(
@@ -279,6 +290,7 @@ def export_xdr_pq_png(
         if int(core_valid.sum()) < 64:
             core_sample = sample
             core_valid = valid
+        # Measure paper white before adjustments, otherwise anchoring cancels exposure.
         sample_lin_pos = invert_linear_strip(core_sample, dens_params, unbounded_hdr=True)
         sample_2020 = np.maximum(sample_lin_pos @ _SRGB_TO_2020.T, 0.0)
         core_luma = (sample_2020 @ _LUMA_2020)[core_valid]
@@ -286,25 +298,29 @@ def export_xdr_pq_png(
         anchor = max(float(np.percentile(core_luma, 92)), 1e-8)
 
     full_h, full_w = img.shape[:2]
-    encoded = np.empty(img.shape, dtype=np.uint16)
+    crop_mask = mask_sub if mask_sub is not None else non_empty
+    box = compute_auto_crop_box(crop_mask, full_w, full_h) if auto_crop else None
+    left, top, right, bottom = box or (0, 0, full_w, full_h)
+    encoded = np.empty((bottom - top, right - left, 3), dtype=np.uint16)
     max_nits = 0.0
-    for y in range(0, full_h, 128):
-        y_end = min(y + 128, full_h)
-        linear = img[y:y_end].astype(np.float32) / divisor
+    for y in range(top, bottom, 128):
+        y_end = min(y + 128, bottom)
+        linear = img[y:y_end, left:right].astype(np.float32) / divisor
         if not np.isfinite(linear).all() or np.any(linear < 0):
             raise ValueError("线性 TIFF 含负值、NaN 或无穷值。")
         content = linear.max(axis=-1) > 1e-5
         if negative:
             assert dens_params is not None
-            pos_lin = invert_linear_strip(linear, dens_params, unbounded_hdr=True)
+            pos_lin = invert_linear_strip(linear, dens_params, unbounded_hdr=True, **controls)
             rgb_nits = np.maximum(0.0, (pos_lin @ _SRGB_TO_2020.T) * (paper_white_nits / anchor))
             if mask_sub is not None:
                 sh_sub = mask_sub.shape[0]
                 sy0 = max(0, int(np.floor(y * sh_sub / full_h)))
                 sy1 = min(sh_sub, int(np.ceil(y_end * sh_sub / full_h)) + 1)
                 strip_keep = cv.resize(mask_sub[sy0:sy1], (full_w, y_end - y), interpolation=cv.INTER_LINEAR)
-                rgb_nits *= strip_keep[..., None]
+                rgb_nits *= strip_keep[:, left:right, None]
         else:
+            linear = _adjust_positive(linear, **controls)
             rgb_nits = np.maximum(0.0, (linear @ _SRGB_TO_2020.T) * (paper_white_nits / anchor))
         # Scale RGB together to preserve chromaticity and avoid per-channel clipping.
         level = rgb_nits.max(axis=-1)
@@ -317,7 +333,7 @@ def export_xdr_pq_png(
         strip_pq = np.rint(_pq_encode(rgb_nits) * 65535).astype(np.uint16)
         if flip_horizontal:
             strip_pq = strip_pq[:, ::-1, :]
-        encoded[y:y_end] = strip_pq
+        encoded[y - top:y_end - top] = strip_pq
 
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.xdr-png-', dir=target.parent) as work:
