@@ -13,7 +13,7 @@ import {
   Unlock,
   Wand2,
 } from "lucide-react";
-import type { DarktableStatus, EnginePacket, FilmStockPreset, ScannerProfile } from "../types";
+import type { DarktableStatus, EnginePacket, FilmStockPreset, GradeAdjustments, ScannerProfile } from "../types";
 
 interface StitchPanelProps {
   packet: EnginePacket | null;
@@ -29,6 +29,7 @@ interface StitchPanelProps {
   onOpenFolder: (path: string) => void;
   onSelectScannerProfile: (profileId: string) => void;
   onToggleFlipHorizontal: (enabled: boolean) => void;
+  onPreviewChange: (action: GradeAdjustments | "reset" | boolean) => Promise<void>;
   onLockRollDmin: () => void;
   onClearRollDmin: () => void;
   onSelectPreset: (presetId: string) => void;
@@ -90,6 +91,7 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
   onOpenFolder,
   onSelectScannerProfile,
   onToggleFlipHorizontal,
+  onPreviewChange,
   onLockRollDmin,
   onClearRollDmin,
   onSelectPreset,
@@ -106,13 +108,50 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
   const [peakNits, setPeakNits] = useState(1000);
   const [isNegative, setIsNegative] = useState(true);
   const [brandFilter, setBrandFilter] = useState<"all" | "fuji" | "kodak" | "cine" | "bw">("all");
+  const [draft, setDraft] = useState<GradeAdjustments | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const rendering = React.useRef(false);
+  const queued = React.useRef<GradeAdjustments | null>(null);
+  React.useEffect(() => () => { queued.current = null; }, [packet?.session_id]);
   if (!packet) return null;
+
+  const controls = draft ?? {
+    exposure_ev: packet.exposure_ev ?? 0,
+    warmth: packet.warmth ?? 0,
+    tint: packet.tint ?? 0,
+  };
+
+  // At most one request in flight. A drag replaces the queued values until release.
+  const changePreview = async (action: GradeAdjustments | "reset" | boolean) => {
+    if (typeof action === "object") {
+      setDraft(action);
+      if (rendering.current) {
+        queued.current = action;
+        return;
+      }
+    }
+    rendering.current = true;
+    setPreviewing(true);
+    try {
+      await onPreviewChange(action);
+      while (queued.current) {
+        const next = queued.current;
+        queued.current = null;
+        await onPreviewChange(next);
+      }
+    } finally {
+      rendering.current = false;
+      setDraft(null);
+      setPreviewing(false);
+    }
+  };
 
   const total = packet.plan?.points?.length ?? 0;
   const isFree = packet.scan_mode === "free";
   const complete = isFree ? packet.index >= 2 : total > 0 && packet.index >= total;
   const isDemo = packet.mode === "demo";
-  const lock = Boolean(packet.busy || packet.joining);
+  const busy = Boolean(packet.busy || packet.joining);
+  const lock = busy || previewing;
   const activeMosaic = packet.last_hdr_mosaic || packet.last_mosaic;
   const hasMosaic = Boolean(activeMosaic);
   const isHdrMaster = Boolean(packet.last_hdr_mosaic);
@@ -412,6 +451,15 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
               <FlipHorizontal2 size={12} />
               药膜面翻拍 · 导出正片与 XDR 时自动水平镜像回正
             </label>
+            <label className="row muted" style={{ cursor: "pointer", fontSize: 11.5 }}>
+              <input
+                type="checkbox"
+                checked={Boolean(packet.auto_crop)}
+                disabled={lock}
+                onChange={(e) => changePreview(e.target.checked)}
+              />
+              自动紧贴画框裁切（去除片夹黑边）
+            </label>
           </div>
 
           <div className="brand-filter-bar" style={{ marginBottom: 7 }}>
@@ -457,6 +505,48 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
               {currentPreset.description}
             </div>
           )}
+
+          <div className="note-box" style={{ marginBottom: 9, display: "grid", gap: 5 }}>
+            <div className="spread">
+              <strong>暗房微调</strong>
+              <span className="muted">{previewing ? "预览中…" : hasMosaic ? "实时预览" : "拼接后可预览"}</span>
+              <button
+                type="button"
+                className="ghost"
+                disabled={lock}
+                style={{ padding: "2px 8px", fontSize: 11 }}
+                onClick={() => changePreview("reset")}
+              >
+                重置
+              </button>
+            </div>
+            {([
+              ["exposure_ev", "曝光", 1.5],
+              ["warmth", "色温 · 冷 ↔ 暖", 1],
+              ["tint", "色调 · 绿 ↔ 品红", 1],
+            ] as const).map(([key, label, limit]) => (
+              <label
+                key={key}
+                style={{ display: "grid", gridTemplateColumns: "98px 1fr 68px", alignItems: "center", gap: 6, fontSize: 12 }}
+              >
+                {label}
+                <input
+                  type="range"
+                  min={-limit}
+                  max={limit}
+                  step={0.01}
+                  value={controls[key]}
+                  aria-label={label}
+                  disabled={!hasMosaic || busy || (previewing && !draft)}
+                  style={{ width: "100%", minWidth: 0, margin: 0, accentColor: "var(--accent)" }}
+                  onChange={(e) => changePreview({ ...controls, [key]: e.target.valueAsNumber })}
+                />
+                <span className="mono" style={{ textAlign: "right" }}>
+                  {controls[key] > 0 ? "+" : ""}{controls[key].toFixed(2)}{key === "exposure_ev" ? " EV" : ""}
+                </span>
+              </label>
+            ))}
+          </div>
 
           <label className="row muted" style={{ marginBottom: 9, cursor: "pointer", fontSize: 12 }}>
             <input

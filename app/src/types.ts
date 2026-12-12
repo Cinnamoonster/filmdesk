@@ -173,6 +173,17 @@ export interface ShotRecord {
   brackets?: BracketRecord[];
 }
 
+export interface GradeAdjustments {
+  exposure_ev: number;
+  warmth: number;
+  tint: number;
+}
+
+export interface LivePreview extends GradeAdjustments {
+  preview_path: string;
+  auto_crop: boolean;
+}
+
 export interface EnginePacket {
   mode: "idle" | "demo" | "usb";
   scan_mode?: "free" | "grid";
@@ -210,6 +221,12 @@ export interface EnginePacket {
   darktable_preset?: string;
   scanner_profile?: string;
   flip_horizontal?: boolean;
+  flat_field_active?: boolean;
+  flat_field_path?: string;
+  exposure_ev?: number;
+  warmth?: number;
+  tint?: number;
+  auto_crop?: boolean;
   locked_dmin_rgb?: number[] | null;
   locked_dmin_source?: string;
   auto_grade_darktable?: boolean;

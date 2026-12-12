@@ -6,6 +6,7 @@ interface CalibrationPanelProps {
   packet: EnginePacket | null;
   onDetectPerfs: () => void;
   onShootCalibRaw: () => void;
+  onFlatField: (clear: boolean) => Promise<void>;
   onApplyWidth: (widthMm: number) => void;
   onApplyShutter: (shutter: string) => void;
   onProceedCapture: () => void;
@@ -15,12 +16,23 @@ export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
   packet,
   onDetectPerfs,
   onShootCalibRaw,
+  onFlatField,
   onApplyWidth,
   onApplyShutter,
   onProceedCapture,
 }) => {
+  const [savingFlat, setSavingFlat] = React.useState(false);
+  const updateFlat = async (clear: boolean) => {
+    if (clear && !window.confirm(`确认清除平场母版？\n${packet?.flat_field_path}`)) return;
+    setSavingFlat(true);
+    try {
+      await onFlatField(clear);
+    } finally {
+      setSavingFlat(false);
+    }
+  };
   const index = packet?.index ?? 0;
-  const lock = Boolean(packet?.busy || packet?.joining);
+  const lock = Boolean(savingFlat || packet?.busy || packet?.joining);
   const isUsb = packet?.mode === "usb";
   const cal = packet?.cal;
   const channels = packet?.stats?.channels;
@@ -58,6 +70,25 @@ export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
             进入推片采集
             <ArrowRight size={14} />
           </button>
+        </div>
+      </div>
+
+      <div className="note-box" style={{ marginBottom: 8 }}>
+        <div className="spread" style={{ flexWrap: "wrap" }}>
+          <span className={`badge ${packet?.flat_field_active ? "ok" : "muted"}`} title={packet?.flat_field_path}>
+            {packet?.flat_field_active ? "平场暗角校正已启用" : "未设置平场"}
+          </span>
+          <div className="row">
+            <button disabled={!packet || lock || packet.auto} onClick={() => updateFlat(false)}>
+              {savingFlat ? "处理中…" : "将最新测光原片设为平场暗角母版"}
+            </button>
+            <button className="ghost" disabled={lock || !packet?.flat_field_active} onClick={() => updateFlat(true)}>
+              清除平场
+            </button>
+          </div>
+        </div>
+        <div className="muted" style={{ marginTop: 5 }}>
+          移除底片和片夹，保持倍率与光圈不变，对空白灯板拍一张校准 RAW。平场用于此工作区后续的线性和 HDR 拼接。
         </div>
       </div>
 

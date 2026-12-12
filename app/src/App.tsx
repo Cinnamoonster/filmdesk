@@ -456,6 +456,18 @@ export default function App() {
                 <CalibrationPanel
                   packet={packet}
                   onDetectPerfs={() => runCmd({ cmd: "cal", pitch: packet?.pitch ?? 4.75 })}
+                  onFlatField={async (clear) => {
+                    const cli = clientRef.current;
+                    if (!cli) return;
+                    setErrorBanner("");
+                    try {
+                      if (clear) await cli.clearFlatField();
+                      else await cli.buildFlatField();
+                      setToast({ text: clear ? "已清除平场母版。" : "已启用平场暗角校正，重新拼接后生效。" });
+                    } catch (err) {
+                      setErrorBanner(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
                   onShootCalibRaw={() => runCmd({ cmd: "test", pitch: packet?.pitch ?? 4.75 })}
                   onApplyWidth={(w) => {
                     if (confirmLeaveSession()) {
@@ -515,6 +527,25 @@ export default function App() {
                 setErrorBanner("");
                 try {
                   await clientRef.current?.setFlipHorizontal(enabled);
+                } catch (err) {
+                  setErrorBanner(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onPreviewChange={async (action) => {
+                const cli = clientRef.current;
+                if (!cli) return;
+                setErrorBanner("");
+                try {
+                  const res = action === "reset"
+                    ? await cli.resetAdjust()
+                    : typeof action === "boolean"
+                    ? await cli.setAutoCrop(action)
+                    : await cli.previewAdjust(action);
+                  const { preview_path, ...values } = res;
+                  setPacket((prev) => prev && prev.session_id === packet?.session_id
+                    ? { ...prev, ...values, last_preview: preview_path }
+                    : prev);
+                  setPreviewRev((n) => n + 1);
                 } catch (err) {
                   setErrorBanner(err instanceof Error ? err.message : String(err));
                 }
