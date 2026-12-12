@@ -20,7 +20,9 @@ from .camera.gphoto import GPhotoCamera, list_usb_cameras
 from .camera.shutter import parse_shutter_seconds
 from .color import (
     FILM_STOCK_PRESETS,
+    SCANNER_PROFILES,
     detect_darktable,
+    estimate_dmin_from_file,
     export_xdr_pq_png,
     generate_quick_negative_preview,
     grade_with_darktable_preset,
@@ -118,6 +120,10 @@ class FilmDeskEngine:
         self.last_graded_path: str = ""
         self.last_dmin_rgb: list[float] | None = None
         self.darktable_preset: str = "auto_color"
+        self.scanner_profile: str = "noritsu_hs1800"
+        self.flip_horizontal: bool = False
+        self.locked_dmin_rgb: list[float] | None = None
+        self.locked_dmin_source: str = ""
         self.auto_grade_darktable: bool = True
         self.auto_open_darktable: bool = False
         self.defer_raw: bool = True
@@ -406,6 +412,10 @@ class FilmDeskEngine:
             "last_graded": self.last_graded_path,
             "last_dmin_rgb": self.last_dmin_rgb,
             "darktable_preset": self.darktable_preset,
+            "scanner_profile": self.scanner_profile,
+            "flip_horizontal": self.flip_horizontal,
+            "locked_dmin_rgb": self.locked_dmin_rgb,
+            "locked_dmin_source": self.locked_dmin_source,
             "auto_grade_darktable": self.auto_grade_darktable,
             "auto_open_darktable": self.auto_open_darktable,
             "defer_raw": self.defer_raw,
@@ -685,6 +695,9 @@ class FilmDeskEngine:
                             notify=on_progress,
                             peak_nits=peak_nits,
                             preset_id=self.darktable_preset,
+                            scanner_profile=self.scanner_profile,
+                            flip_horizontal=self.flip_horizontal,
+                            locked_dmin=self.locked_dmin_rgb,
                         )
                     except TypeError:
                         result = process_hdr_stitch(folder, notify=on_progress, peak_nits=peak_nits)
@@ -706,9 +719,10 @@ class FilmDeskEngine:
                     self.last_mosaic_path = str(out_file)
                 dt_info = detect_darktable()
                 graded_ok = False
-                if self.auto_grade_darktable and dt_info.get("cli"):
+                if self.auto_grade_darktable:
                     preset_label = FILM_STOCK_PRESETS.get(self.darktable_preset, {}).get("short_label", self.darktable_preset)
-                    self.stitch_progress = f"已完成 {rel}，正在用 Darktable（{preset_label}）全自动去色罩出片…"
+                    scanner_label = SCANNER_PROFILES.get(self.scanner_profile, {}).get("short_label", self.scanner_profile)
+                    self.stitch_progress = f"已完成 {rel}，正在用 {scanner_label} · {preset_label} 物理密度引擎出片…"
                     self.note = self.stitch_progress
                     self.publish()
                     try:
@@ -716,15 +730,18 @@ class FilmDeskEngine:
                             out_file,
                             preset_id=self.darktable_preset,
                             output_format="tiff16",
+                            scanner_profile=self.scanner_profile,
+                            flip_horizontal=self.flip_horizontal,
+                            locked_dmin=self.locked_dmin_rgb,
                         )
                         self.last_graded_path = grade_res["output"]
                         self.last_preview_path = grade_res["preview_path"]
                         self.last_dmin_rgb = grade_res["dmin_rgb"]
                         graded_ok = True
-                        self.stitch_progress = f"已完成：{rel} · Darktable（{preset_label}）16-bit 去色罩成片已就绪"
+                        self.stitch_progress = f"已完成：{rel} · {scanner_label}（{preset_label}）16-bit 去色罩成片已就绪"
                         self.note = self.stitch_progress
                     except Exception as dt_err:
-                        self.stitch_progress = f"已完成 {rel}（Darktable 自动出片跳过：{dt_err}），生成快速预览…"
+                        self.stitch_progress = f"已完成 {rel}（自动出片跳过：{dt_err}），生成快速预览…"
                 if not graded_ok:
                     self.stitch_progress = f"已完成 {rel}，正在生成去橙罩正片预览…"
                     try:
@@ -791,6 +808,9 @@ class FilmDeskEngine:
                 peak_nits=peak_nits,
                 negative=negative,
                 preset_id=self.darktable_preset if negative else None,
+                scanner_profile=self.scanner_profile,
+                flip_horizontal=self.flip_horizontal,
+                locked_dmin=self.locked_dmin_rgb if negative else None,
             )
             self.last_xdr_png, self.last_xdr_avif = result['xdr_png'], result['xdr_avif']
             return result
@@ -799,15 +819,82 @@ class FilmDeskEngine:
             self.joining_folder = None
             self.publish()
 
+    def set_scanner_profile(self, profile_id: str) -> dict[str, Any]:
+        if profile_id not in SCANNER_PROFILES:
+            raise ValueError(f"不支持的扫描仪色彩内核：{profile_id}")
+        self.scanner_profile = profile_id
+        self.publish()
+        return {"ok": True, "scanner_profile": self.scanner_profile}
+
+    def set_flip_horizontal(self, enabled: bool) -> dict[str, Any]:
+        self.flip_horizontal = bool(enabled)
+        self.publish()
+        return {"ok": True, "flip_horizontal": self.flip_horizontal}
+
+    def lock_roll_dmin(self, source_path: str | None = None) -> dict[str, Any]:
+        """Lock film-base Dmin RGB for the entire roll from the active mosaic, latest check RAW, or explicit file."""
+        target_path: Path | None = None
+        source_label = ""
+        if source_path:
+            target_path = Path(source_path).expanduser().resolve()
+            source_label = target_path.name
+        elif self.last_hdr_mosaic or self.last_mosaic_path:
+            target_path = Path(self.last_hdr_mosaic or self.last_mosaic_path).expanduser().resolve()
+            source_label = f"拼接母版（{self.session_name or target_path.parent.name}）"
+        elif self.out is not None:
+            checks = sorted(self.out.glob("check_*.CR2"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if not checks:
+                checks = sorted(self.out.glob("tile_*.CR2"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if checks:
+                target_path = checks[0]
+                source_label = f"原片 {target_path.name}"
+
+        if target_path is None or not target_path.is_file():
+            if self.last_dmin_rgb and len(self.last_dmin_rgb) == 3:
+                self.locked_dmin_rgb = [round(float(x), 5) for x in self.last_dmin_rgb]
+                self.locked_dmin_source = "当前组测算片基"
+                self.publish()
+                return {
+                    "ok": True,
+                    "locked_dmin_rgb": self.locked_dmin_rgb,
+                    "locked_dmin_source": self.locked_dmin_source,
+                }
+            raise ValueError("当前没有可供采样片基的拼接母版或 RAW 原片，请先拍一张测光片头或完成拼接。")
+
+        dmin = estimate_dmin_from_file(target_path)
+        self.locked_dmin_rgb = dmin
+        self.locked_dmin_source = source_label
+        self.last_dmin_rgb = dmin
+        self.note = f"已锁定整卷片基 Dmin（{' / '.join(f'{v:.3f}' for v in dmin)}），后续同卷画格将自动沿用。"
+        self.publish()
+        return {
+            "ok": True,
+            "locked_dmin_rgb": self.locked_dmin_rgb,
+            "locked_dmin_source": self.locked_dmin_source,
+        }
+
+    def clear_roll_dmin(self) -> dict[str, Any]:
+        self.locked_dmin_rgb = None
+        self.locked_dmin_source = ""
+        self.note = "已解除整卷片基锁定，恢复逐格自动测算片基。"
+        self.publish()
+        return {"ok": True, "locked_dmin_rgb": None, "locked_dmin_source": ""}
+
     def grade_current_with_darktable(
         self,
         preset_id: str = "auto_color",
         output_format: str = "tiff16",
         mosaic_path: str | None = None,
+        scanner_profile: str | None = None,
+        flip_horizontal: bool | None = None,
     ) -> dict[str, Any]:
-        """Serialize headless Darktable negadoctor preset grading with stitching/capture."""
+        """Serialize physical density-domain grading with stitching/capture."""
         if preset_id not in FILM_STOCK_PRESETS:
             raise ValueError(f"不支持的胶卷预设：{preset_id}")
+        prof = scanner_profile or self.scanner_profile
+        if prof not in SCANNER_PROFILES:
+            raise ValueError(f"不支持的扫描仪色彩内核：{prof}")
+        flip = self.flip_horizontal if flip_horizontal is None else bool(flip_horizontal)
         if not self.operation_lock.acquire(timeout=2.0):
             raise RuntimeError("相机正在执行操作，请稍等。")
         try:
@@ -822,22 +909,32 @@ class FilmDeskEngine:
             self.disarm()
             self.pending = False
             self.darktable_preset = preset_id
+            self.scanner_profile = prof
+            self.flip_horizontal = flip
             label = FILM_STOCK_PRESETS[preset_id]["short_label"]
-            self.stitch_progress = f"正在使用 Darktable（{label}）全自动去色罩出片…"
+            scanner_label = SCANNER_PROFILES[prof]["short_label"]
+            self.stitch_progress = f"正在使用 {scanner_label} · {label} 物理密度引擎出片…"
             self.note = self.stitch_progress
             self.publish()
         finally:
             self.operation_lock.release()
         try:
-            res = grade_with_darktable_preset(target, preset_id=preset_id, output_format=output_format)
+            res = grade_with_darktable_preset(
+                target,
+                preset_id=preset_id,
+                output_format=output_format,
+                scanner_profile=prof,
+                flip_horizontal=flip,
+                locked_dmin=self.locked_dmin_rgb,
+            )
             self.last_graded_path = res["output"]
             self.last_preview_path = res["preview_path"]
             self.last_dmin_rgb = res["dmin_rgb"]
-            self.stitch_progress = f"Darktable 去色罩完成（{label}）：{Path(res['output']).name}"
+            self.stitch_progress = f"{scanner_label} 出片完成（{label}）：{Path(res['output']).name}"
             self.note = self.stitch_progress
             return res
         except Exception as exc:
-            self.stitch_progress = f"Darktable 去色罩失败：{exc}"
+            self.stitch_progress = f"去色罩出片失败：{exc}"
             self.note = self.stitch_progress
             raise
         finally:

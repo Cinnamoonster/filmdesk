@@ -67,6 +67,9 @@ def process_hdr_stitch(
     notify: Callable[[str], None] = print,
     peak_nits: float = 1000.0,
     preset_id: str | None = None,
+    scanner_profile: str = "noritsu_hs1800",
+    flip_horizontal: bool = False,
+    locked_dmin: list[float] | tuple[float, float, float] | None = None,
 ) -> dict[str, str]:
     """Decode every bracket, fuse native float32 tiles, stitch, and render HDR PNG."""
     _validate_luminance(float(peak_nits))
@@ -133,7 +136,14 @@ def process_hdr_stitch(
     mosaic.rename(hdr_mosaic)
     notify('32-bit HDR 拼接完成，正在输出 Rec.2020 PQ…')
     try:
-        exported = export_xdr_pq_png(hdr_mosaic, peak_nits=peak_nits, preset_id=preset_id)
+        exported = export_xdr_pq_png(
+            hdr_mosaic,
+            peak_nits=peak_nits,
+            preset_id=preset_id,
+            scanner_profile=scanner_profile,
+            flip_horizontal=flip_horizontal,
+            locked_dmin=locked_dmin,
+        )
     except TypeError:
         exported = export_xdr_pq_png(hdr_mosaic, peak_nits=peak_nits)
     if exported.get('avif_error'):

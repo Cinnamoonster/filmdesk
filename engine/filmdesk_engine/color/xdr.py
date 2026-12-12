@@ -214,13 +214,16 @@ def export_xdr_pq_png(
     paper_white_nits: float = 203.0,
     negative: bool = True,
     preset_id: str | None = None,
+    scanner_profile: str = "noritsu_hs1800",
+    flip_horizontal: bool = False,
+    locked_dmin: list[float] | tuple[float, float, float] | None = None,
 ) -> dict:
-    """Render HDR with per-channel C-41 density neutralization, core paper-white anchor, and smooth highlight shoulder.
+    """Render HDR using shared Beer-Lambert density-domain unmixing, core paper-white anchor, and smooth highlight shoulder.
 
     Float TIFF values are relative linear light (uint16 is divided by 65535).
-    Negative film neutralizes orange base Dmin and per-channel C-41 dye contrast slopes inside
-    the central photograph core so film-holder borders never crush midtones or cause blue casts.
-    Positive input uses 1.0 as paper white.
+    Negative film performs Integral->Analytical density unmixing inside the central photograph core
+    (matching Noritsu HS-1800 / Frontier SP-3000 / Flextight X5 profiles) so film-holder borders
+    never crush midtones or cause yellow/blue casts. Positive input uses 1.0 as paper white.
     """
     peak_nits, paper_white_nits = float(peak_nits), float(paper_white_nits)
     _validate_luminance(peak_nits, paper_white_nits)
@@ -247,82 +250,40 @@ def export_xdr_pq_png(
     if negative and not valid.any() and non_empty.any() and sample_peak > 1.05:
         valid = non_empty
 
-    dmin = np.ones(3, dtype=np.float32)
     dmin_tiff = np.ones(3, dtype=np.float32)
-    d_floor = np.zeros(3, dtype=np.float32)
-    ch_gamma = np.full(3, _GAMMA_FILM, dtype=np.float32)
     anchor = 1.0
-    holder_keep_sub: np.ndarray | None = None
-    preset_cfg = None
-    if negative and preset_id:
-        from .darktable import FILM_STOCK_PRESETS
-        preset_cfg = FILM_STOCK_PRESETS.get(preset_id)
-    is_bw_preset = bool(preset_cfg and int(preset_cfg.get("film_stock", 1)) == 0)
-    wb_hi_bias = np.array(preset_cfg.get("wb_high_bias", (1.0, 1.0, 1.0)), dtype=np.float32) if preset_cfg else np.ones(3, dtype=np.float32)
-    wb_lo_bias = np.array(preset_cfg.get("wb_low_bias", (1.0, 1.0, 1.0)), dtype=np.float32) if preset_cfg else np.ones(3, dtype=np.float32)
-    gamma_scale = float(preset_cfg.get("gamma", 3.34)) / 3.34 if preset_cfg else 1.0
-    sat_mult = float(preset_cfg.get("sat_mult", 1.22)) if preset_cfg else 1.22
-    toe_pedestal = 0.0
+    dens_params: dict | None = None
+    mask_sub: np.ndarray | None = None
 
     if negative:
         if not valid.any():
             raise ValueError("没有可用于估计片基的有效画幅（全黑或灯板触顶）。")
-        # 1. Perform C-41 Dmin & optical-density inversion directly in Linear Rec.2020 working space
-        #    (matching Darktable 5.x colorin + negadoctor and eliminating green->blue yellow casts).
-        dmin_tiff = np.maximum(np.percentile(sample[valid], 98.5, axis=0).astype(np.float32), 1e-5)
-        sample_2020_in = np.maximum(sample @ _SRGB_TO_2020.T, 0.0)
-        dmin = np.percentile(sample_2020_in[valid], 98.5, axis=0).astype(np.float32)
-        dmin = np.maximum(dmin, 1e-5)
+        from .darktable import FILM_STOCK_PRESETS
+        from .density_engine import analyze_density_params, invert_linear_strip
 
-        # 2. Restrict tone & color-slope anchoring to central 15%..85% photo core so opaque
-        #    film-holder borders never hijack white balance or crush photo midtones.
+        preset_cfg = FILM_STOCK_PRESETS.get(preset_id) if preset_id else None
+        dens_params = analyze_density_params(
+            sample,
+            scanner_profile=scanner_profile,
+            preset_cfg=preset_cfg,
+            locked_dmin=locked_dmin,
+        )
+        dmin_tiff = dens_params["dmin"]
+        mask_sub = dens_params["mask_sub"]
+
         sh, sw = sample.shape[:2]
-        core_box = np.zeros((sh, sw), dtype=bool)
         y0, y1 = int(sh * 0.15), max(int(sh * 0.15) + 1, int(sh * 0.85))
         x0, x1 = int(sw * 0.15), max(int(sw * 0.15) + 1, int(sw * 0.85))
-        core_box[y0:y1, x0:x1] = True
-        core_mask = core_box & valid
-        if int(core_mask.sum()) < 64:
-            core_mask = valid
-
-        core_px_raw = sample[core_mask]
-        core_p005 = np.percentile(core_px_raw, 0.5, axis=0).astype(np.float32)
-        holder_keep_sub = _detect_holder_border_mask(sample, non_empty, core_p005)
-
-        core_px = sample_2020_in[core_mask]
-        core_density = np.maximum(0.0, -np.log10(np.clip(core_px / dmin[None, :], 1e-5, 2.0)))
-        luma_d = core_density @ _LUMA_2020
-        hi_lo, hi_hi = np.percentile(luma_d, [86.0, 99.0])
-        hi_band = core_density[(luma_d >= hi_lo) & (luma_d <= hi_hi)]
-        if len(hi_band) >= 32:
-            spread = hi_band.max(axis=1) - hi_band.min(axis=1)
-            d_hi = np.maximum(np.median(hi_band[spread <= np.median(spread)], axis=0).astype(np.float32), 0.12)
-        else:
-            d_hi = np.maximum(np.percentile(core_density, 96.0, axis=0).astype(np.float32), 0.12)
-
-        d_lo = np.percentile(core_density, 2.5, axis=0).astype(np.float32)
-        d_floor = np.where(d_lo > 0.02, d_lo * 0.82, 0.0).astype(np.float32)
-        spans = np.maximum(d_hi - d_floor, 0.12)
-        raw_slope = float(np.mean(spans)) / spans
-        raw_slope /= float(np.mean(raw_slope))
-        # Equalize C-41 dye slopes (88% neutralization preserves genuine cool overcast daylight like Noritsu HS-1800)
-        slope_norm = np.clip(1.0 + 0.88 * (raw_slope - 1.0), 0.68, 1.48).astype(np.float32)
-        base_g = _GAMMA_FILM * gamma_scale
-        ch_gamma = (base_g * slope_norm).astype(np.float32)
-
-        adj_core_d = np.maximum(0.0, core_density - d_floor[None, :])
-        sample_scene = np.maximum(0.0, np.power(10.0, adj_core_d * ch_gamma[None, :]) - 1.0).astype(np.float32)
-        raw_anchor = max(float(np.percentile(sample_scene @ _LUMA_2020, 92)), 1e-6)
-        toe_pedestal = 0.0018 * raw_anchor
-        sample_scene = sample_scene + toe_pedestal
-        if is_bw_preset:
-            mono = sample_scene @ _LUMA_2020
-            sample_scene = np.repeat(mono[:, None], 3, axis=1)
-        else:
-            s709 = np.maximum(sample_scene @ _2020_TO_SRGB.T, 0.0)
-            sample_scene = np.maximum(restore_c41_chroma_linear(s709, sat_mult=sat_mult, ref_white=raw_anchor) @ _SRGB_TO_2020.T, 0.0)
+        core_sample = sample[y0:y1, x0:x1]
+        core_valid = valid[y0:y1, x0:x1]
+        if int(core_valid.sum()) < 64:
+            core_sample = sample
+            core_valid = valid
+        sample_lin_pos = invert_linear_strip(core_sample, dens_params, unbounded_hdr=True)
+        sample_2020 = np.maximum(sample_lin_pos @ _SRGB_TO_2020.T, 0.0)
+        core_luma = (sample_2020 @ _LUMA_2020)[core_valid]
         # Anchor 92nd-percentile core photo highlight to paper_white_nits (203 nits)
-        anchor = max(float(np.percentile(sample_scene @ _LUMA_2020, 92)), 1e-8)
+        anchor = max(float(np.percentile(core_luma, 92)), 1e-8)
 
     full_h, full_w = img.shape[:2]
     encoded = np.empty(img.shape, dtype=np.uint16)
@@ -334,33 +295,17 @@ def export_xdr_pq_png(
             raise ValueError("线性 TIFF 含负值、NaN 或无穷值。")
         content = linear.max(axis=-1) > 1e-5
         if negative:
-            lin_2020 = np.maximum(linear @ _SRGB_TO_2020.T, 0.0)
-            dens = np.maximum(0.0, -np.log10(np.clip(lin_2020 / dmin[None, None, :], 1e-5, 2.0)))
-            adj_d = np.maximum(0.0, dens - d_floor[None, None, :])
-            scene_2020 = (np.maximum(0.0, np.power(10.0, adj_d * ch_gamma[None, None, :]) - 1.0) + toe_pedestal).astype(np.float32)
-            if is_bw_preset:
-                mono = scene_2020 @ _LUMA_2020
-                scene_2020 = np.repeat(mono[..., None], 3, axis=-1)
-            else:
-                if preset_cfg is not None:
-                    rel_y = np.clip((scene_2020 @ _LUMA_2020) / anchor, 0.0, 1.0)[..., None]
-                    tint = wb_lo_bias[None, None, :] * (1.0 - rel_y) + wb_hi_bias[None, None, :] * rel_y
-                    scene_2020 = scene_2020 * tint
-                s709 = np.maximum(scene_2020 @ _2020_TO_SRGB.T, 0.0)
-                scene_2020 = np.maximum(restore_c41_chroma_linear(s709, sat_mult=sat_mult, ref_white=anchor) @ _SRGB_TO_2020.T, 0.0)
-            rgb_nits = np.maximum(0.0, scene_2020 * (paper_white_nits / anchor))
+            assert dens_params is not None
+            pos_lin = invert_linear_strip(linear, dens_params, unbounded_hdr=True)
+            rgb_nits = np.maximum(0.0, (pos_lin @ _SRGB_TO_2020.T) * (paper_white_nits / anchor))
+            if mask_sub is not None:
+                sh_sub = mask_sub.shape[0]
+                sy0 = max(0, int(np.floor(y * sh_sub / full_h)))
+                sy1 = min(sh_sub, int(np.ceil(y_end * sh_sub / full_h)) + 1)
+                strip_keep = cv.resize(mask_sub[sy0:sy1], (full_w, y_end - y), interpolation=cv.INTER_LINEAR)
+                rgb_nits *= strip_keep[..., None]
         else:
             rgb_nits = np.maximum(0.0, (linear @ _SRGB_TO_2020.T) * (paper_white_nits / anchor))
-        if holder_keep_sub is not None:
-            # Upsample soft holder mask for this strip so opaque film-holder frame stays clean darkroom black
-            sy0 = max(0, int(np.floor(y / stride)))
-            sy1 = min(holder_keep_sub.shape[0], int(np.ceil(y_end / stride)) + 1)
-            strip_keep = cv.resize(
-                holder_keep_sub[sy0:sy1],
-                (full_w, y_end - y),
-                interpolation=cv.INTER_LINEAR,
-            )
-            rgb_nits *= strip_keep[..., None]
         # Scale RGB together to preserve chromaticity and avoid per-channel clipping.
         level = rgb_nits.max(axis=-1)
         excess = np.maximum(level - paper_white_nits, 0)
@@ -369,7 +314,10 @@ def export_xdr_pq_png(
         rgb_nits *= (mapped / np.maximum(level, 1e-8))[..., None]
         rgb_nits[~content] = 0
         max_nits = max(max_nits, float(np.max(rgb_nits @ _LUMA_2020)))
-        encoded[y:y_end] = np.rint(_pq_encode(rgb_nits) * 65535).astype(np.uint16)
+        strip_pq = np.rint(_pq_encode(rgb_nits) * 65535).astype(np.uint16)
+        if flip_horizontal:
+            strip_pq = strip_pq[:, ::-1, :]
+        encoded[y:y_end] = strip_pq
 
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.xdr-png-', dir=target.parent) as work:

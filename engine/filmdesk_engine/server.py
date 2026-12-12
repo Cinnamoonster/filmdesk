@@ -25,6 +25,7 @@ from .color import (
     export_with_darktable_cli,
     generate_quick_negative_preview,
     list_film_stock_presets,
+    list_scanner_profiles,
     open_in_darktable,
 )
 from .runtime import FilmDeskEngine
@@ -138,6 +139,20 @@ class DarktableActionPayload(BaseModel):
     output_path: str | None = None
     preset_id: str = "auto_color"
     output_format: str = "tiff16"
+    scanner_profile: str | None = None
+    flip_horizontal: bool | None = None
+
+
+class ScannerProfilePayload(BaseModel):
+    scanner_profile: str
+
+
+class FlipHorizontalPayload(BaseModel):
+    enabled: bool
+
+
+class LockDminPayload(BaseModel):
+    source_path: str | None = None
 
 
 def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
@@ -261,7 +276,46 @@ def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
     @app.get("/api/darktable/presets")
     def get_darktable_presets(x_desk: str | None = Header(default=None)) -> dict[str, Any]:
         require_token(x_desk)
-        return {"presets": list_film_stock_presets()}
+        return {
+            "presets": list_film_stock_presets(),
+            "scanner_profiles": list_scanner_profiles(),
+        }
+
+    @app.post("/api/color/scanner-profile")
+    def set_scanner_profile(
+        payload: ScannerProfilePayload,
+        x_desk: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        require_token(x_desk)
+        try:
+            return engine.set_scanner_profile(payload.scanner_profile)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/color/flip-horizontal")
+    def set_flip_horizontal(
+        payload: FlipHorizontalPayload,
+        x_desk: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        require_token(x_desk)
+        return engine.set_flip_horizontal(payload.enabled)
+
+    @app.post("/api/color/lock-dmin")
+    async def lock_roll_dmin(
+        payload: LockDminPayload | None = None,
+        x_desk: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        require_token(x_desk)
+        try:
+            src_path = payload.source_path if payload is not None else None
+            return await asyncio.to_thread(engine.lock_roll_dmin, src_path)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/color/clear-dmin")
+    def clear_roll_dmin(x_desk: str | None = Header(default=None)) -> dict[str, Any]:
+        require_token(x_desk)
+        return engine.clear_roll_dmin()
 
     @app.post("/api/darktable/grade")
     async def grade_darktable_preset(
@@ -275,6 +329,8 @@ def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
                 payload.preset_id,
                 payload.output_format,
                 payload.mosaic_path,
+                payload.scanner_profile,
+                payload.flip_horizontal,
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

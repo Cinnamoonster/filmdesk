@@ -749,13 +749,31 @@ def grade_with_darktable_preset(
     output_format: str = "tiff16",
     output_path: str | Path | None = None,
     write_sidecar: bool = True,
+    scanner_profile: str = "noritsu_hs1800",
+    flip_horizontal: bool = False,
+    locked_dmin: list[float] | tuple[float, float, float] | None = None,
+    engine: str = "density",
 ) -> dict[str, Any]:
-    """Zero-touch headless Darktable 5.x negadoctor grading & export using a built-in film preset.
+    """Zero-touch automated film inversion & export using built-in film stock presets.
 
-    Automatically estimates film base Dmin, dynamic range D_max, and highlight/shadow balance,
-    generates a valid Darktable negadoctor XMP, runs darktable-cli headlessly, and produces both
-    the full-resolution graded deliverable (16-bit TIFF or high-res JPG) and an instant UI preview.
+    By default (`engine="density"`), uses our fast physical Beer-Lambert density-domain engine
+    supporting Noritsu HS-1800, Fujifilm Frontier SP-3000, and Hasselblad Flextight X5 profiles,
+    roll-locked film base Dmin, and optional emulsion-up horizontal mirroring.
+    Pass `engine="darktable"` to invoke headless Darktable 5.x `darktable-cli` negadoctor.
     """
+    if engine == "density":
+        from .density_engine import grade_with_density_engine
+
+        return grade_with_density_engine(
+            mosaic_tif,
+            preset_id=preset_id,
+            scanner_profile=scanner_profile,
+            output_format=output_format,
+            output_path=output_path,
+            flip_horizontal=flip_horizontal,
+            locked_dmin=locked_dmin,
+        )
+
     info = detect_darktable()
     if not info["cli"]:
         raise RuntimeError(

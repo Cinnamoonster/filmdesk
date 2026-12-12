@@ -128,3 +128,96 @@ def test_estimate_negadoctor_uses_ra4_paper_gamma_and_positive_fog_offset(tmp_pa
     # Rec.2020 working-space Dmin_B must reflect green->blue matrix mixing (> raw TIFF Dmin_B)
     # so Darktable colorin + negadoctor never underestimates blue base and turns highlights yellow.
     assert est["dmin_work_rgb"][2] > est["dmin_rgb"][2]
+
+
+def test_density_engine_three_scanner_profiles_flip_and_roll_lock(tmp_path: Path):
+    import cv2 as cv
+    from filmdesk_engine.color.density_engine import (
+        SCANNER_PROFILES,
+        grade_with_density_engine,
+        list_scanner_profiles,
+    )
+
+    profs = list_scanner_profiles()
+    assert {p["id"] for p in profs} == {"noritsu_hs1800", "frontier_sp3000", "flextight_x5"}
+    # Every Beer-Lambert density matrix row must sum strictly to 1.0 (neutral preservation)
+    for pid, cfg in SCANNER_PROFILES.items():
+        mat = np.asarray(cfg["density_matrix"], dtype=np.float32)
+        np.testing.assert_allclose(mat.sum(axis=1), 1.0, atol=1e-5, err_msg=pid)
+
+    src = _write_synthetic_negative_tiff(tmp_path / "neg_density.tif", dtype=np.float32)
+    out_hs = grade_with_density_engine(
+        src,
+        preset_id="fuji_c400",
+        scanner_profile="noritsu_hs1800",
+        output_format="tiff16",
+        output_path=tmp_path / "out_hs.tif",
+        flip_horizontal=False,
+    )
+    out_hs_flip = grade_with_density_engine(
+        src,
+        preset_id="fuji_c400",
+        scanner_profile="noritsu_hs1800",
+        output_format="tiff16",
+        output_path=tmp_path / "out_hs_flip.tif",
+        flip_horizontal=True,
+    )
+    im_a = tif.imread(out_hs["output"])
+    im_b = tif.imread(out_hs_flip["output"])
+    assert im_a.dtype == np.uint16 and im_a.shape == im_b.shape
+    np.testing.assert_array_equal(im_a[:, ::-1, :], im_b)
+
+    # SP-3000 + locked roll Dmin must respect locked_dmin exactly and produce JPEG + preview
+    out_sp = grade_with_density_engine(
+        src,
+        preset_id="fuji_c400",
+        scanner_profile="frontier_sp3000",
+        output_format="jpeg",
+        output_path=tmp_path / "out_sp.jpg",
+        locked_dmin=[0.72, 0.36, 0.19],
+    )
+    assert out_sp["dmin_locked"] is True
+    assert out_sp["dmin_rgb"] == pytest.approx([0.72, 0.36, 0.19], abs=1e-3)
+    assert Path(out_sp["output"]).is_file()
+    assert Path(out_sp["preview_path"]).is_file()
+    assert cv.imread(out_sp["output"]) is not None
+
+    # Flextight X5 archival profile
+    out_x5 = grade_with_density_engine(
+        src,
+        preset_id="auto_color",
+        scanner_profile="flextight_x5",
+        output_format="tiff16",
+        output_path=tmp_path / "out_x5.tif",
+    )
+    assert out_x5["scanner_profile"] == "flextight_x5"
+
+
+def test_color_api_scanner_profile_flip_and_roll_lock_endpoints(tmp_path: Path):
+    from fastapi.testclient import TestClient
+    from filmdesk_engine.runtime import FilmDeskEngine
+    from filmdesk_engine.server import create_app
+
+    src = _write_synthetic_negative_tiff(tmp_path / "mosaic.tif", dtype=np.float32)
+    eng = FilmDeskEngine(workspace=tmp_path)
+    eng.last_mosaic_path = str(src)
+    app = create_app(eng, token="tok-color")
+    hdr = {"X-Desk": "tok-color"}
+    with TestClient(app) as client:
+        r0 = client.get("/api/darktable/presets", headers=hdr)
+        assert r0.status_code == 200
+        assert len(r0.json()["scanner_profiles"]) == 3
+
+        r1 = client.post("/api/color/scanner-profile", json={"scanner_profile": "frontier_sp3000"}, headers=hdr)
+        assert r1.status_code == 200 and r1.json()["scanner_profile"] == "frontier_sp3000"
+
+        r2 = client.post("/api/color/flip-horizontal", json={"enabled": True}, headers=hdr)
+        assert r2.status_code == 200 and r2.json()["flip_horizontal"] is True
+
+        r3 = client.post("/api/color/lock-dmin", json={}, headers=hdr)
+        assert r3.status_code == 200
+        assert len(r3.json()["locked_dmin_rgb"]) == 3
+        assert eng.locked_dmin_rgb is not None
+
+        r4 = client.post("/api/color/clear-dmin", headers=hdr)
+        assert r4.status_code == 200 and eng.locked_dmin_rgb is None

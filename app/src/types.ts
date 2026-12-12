@@ -208,6 +208,10 @@ export interface EnginePacket {
   last_graded?: string;
   last_dmin_rgb?: number[] | null;
   darktable_preset?: string;
+  scanner_profile?: string;
+  flip_horizontal?: boolean;
+  locked_dmin_rgb?: number[] | null;
+  locked_dmin_source?: string;
   auto_grade_darktable?: boolean;
   auto_open_darktable?: boolean;
   defer_raw?: boolean;
@@ -301,6 +305,14 @@ export interface FilmStockPreset {
   subtitle?: string;
   description: string;
   is_bw: boolean;
+}
+
+export interface ScannerProfile {
+  id: string;
+  label: string;
+  short_label: string;
+  subtitle: string;
+  description: string;
 }
 
 export interface EngineConnection {

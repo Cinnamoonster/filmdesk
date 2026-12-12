@@ -5,6 +5,7 @@ import type {
   EnginePacket,
   FilmStockPreset,
   ProbeReport,
+  ScannerProfile,
   SessionSummary,
 } from "../types";
 
@@ -219,8 +220,39 @@ export class FilmDeskClient {
     return this.request("/api/darktable/status");
   }
 
-  async fetchDarktablePresets(): Promise<{ presets: FilmStockPreset[] }> {
+  async fetchDarktablePresets(): Promise<{ presets: FilmStockPreset[]; scanner_profiles?: ScannerProfile[] }> {
     return this.request("/api/darktable/presets");
+  }
+
+  async setScannerProfile(scannerProfile: string): Promise<{ ok: boolean; scanner_profile: string }> {
+    return this.request("/api/color/scanner-profile", {
+      method: "POST",
+      body: JSON.stringify({ scanner_profile: scannerProfile }),
+    });
+  }
+
+  async setFlipHorizontal(enabled: boolean): Promise<{ ok: boolean; flip_horizontal: boolean }> {
+    return this.request("/api/color/flip-horizontal", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  async lockRollDmin(sourcePath?: string): Promise<{
+    ok: boolean;
+    locked_dmin_rgb: number[];
+    locked_dmin_source: string;
+  }> {
+    return this.request("/api/color/lock-dmin", {
+      method: "POST",
+      body: JSON.stringify({ source_path: sourcePath || undefined }),
+    });
+  }
+
+  async clearRollDmin(): Promise<{ ok: boolean; locked_dmin_rgb: null; locked_dmin_source: string }> {
+    return this.request("/api/color/clear-dmin", {
+      method: "POST",
+    });
   }
 
   async gradeWithDarktablePreset(

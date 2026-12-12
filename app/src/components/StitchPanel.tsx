@@ -3,19 +3,23 @@ import {
   ArrowLeft,
   ExternalLink,
   FastForward,
+  FlipHorizontal2,
   FolderOpen,
   Layers,
+  Lock,
   Monitor,
   Palette,
   Sparkles,
+  Unlock,
   Wand2,
 } from "lucide-react";
-import type { DarktableStatus, EnginePacket, FilmStockPreset } from "../types";
+import type { DarktableStatus, EnginePacket, FilmStockPreset, ScannerProfile } from "../types";
 
 interface StitchPanelProps {
   packet: EnginePacket | null;
   darktable: DarktableStatus | null;
   presets: FilmStockPreset[];
+  scannerProfiles: ScannerProfile[];
   previewUrl: string | null;
   onBackToCapture: () => void;
   onNextFrame: () => void;
@@ -23,6 +27,10 @@ interface StitchPanelProps {
   onHdrStitch: (peakNits: number) => void;
   onJoinTiff: () => void;
   onOpenFolder: (path: string) => void;
+  onSelectScannerProfile: (profileId: string) => void;
+  onToggleFlipHorizontal: (enabled: boolean) => void;
+  onLockRollDmin: () => void;
+  onClearRollDmin: () => void;
   onSelectPreset: (presetId: string) => void;
   onToggleAutoGrade: (enabled: boolean) => void;
   onGradePreset: (presetId: string, format: "tiff16" | "jpeg") => void;
@@ -37,10 +45,34 @@ interface StitchPanelProps {
 const FALLBACK_PRESETS: FilmStockPreset[] = [
   {
     id: "auto_color",
-    label: "彩色负片 · 自动中性（推荐默认）",
-    short_label: "自动中性彩负",
-    description: "自动测算片基橙罩与白平衡，还原自然中性色彩。",
+    label: "彩色负片 · 诺日士中性（推荐默认）",
+    short_label: "诺日士标准中性",
+    description: "对齐诺日士 HS-1800 冲印扫描仪色彩曲线，高光白净通透、暗部保留柔润层次。",
     is_bw: false,
+  },
+];
+
+const FALLBACK_SCANNERS: ScannerProfile[] = [
+  {
+    id: "noritsu_hs1800",
+    label: "诺日士 Noritsu HS-1800",
+    short_label: "诺日士 HS-1800",
+    subtitle: "宽容中性 · 清透写实",
+    description: "对标冲印店主力 Noritsu HS-1800：宽动态、克制中性白点、干净颗粒。",
+  },
+  {
+    id: "frontier_sp3000",
+    label: "富士 Frontier SP-3000",
+    short_label: "富士 SP-3000",
+    subtitle: "暖阳高光 · 青绿暗部",
+    description: "模拟富士 SP-3000：暖金高光与微青暗部层次，并附轻度色度颗粒平滑。",
+  },
+  {
+    id: "flextight_x5",
+    label: "哈苏 Flextight X5",
+    short_label: "哈苏 X5 归档",
+    subtitle: "平直宽容 · 精修母版",
+    description: "模拟 Hasselblad Flextight X5 归档风格：平直高宽容度，适合后期精修。",
   },
 ];
 
@@ -48,6 +80,7 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
   packet,
   darktable,
   presets,
+  scannerProfiles,
   previewUrl,
   onBackToCapture,
   onNextFrame,
@@ -55,6 +88,10 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
   onHdrStitch,
   onJoinTiff,
   onOpenFolder,
+  onSelectScannerProfile,
+  onToggleFlipHorizontal,
+  onLockRollDmin,
+  onClearRollDmin,
   onSelectPreset,
   onToggleAutoGrade,
   onGradePreset,
@@ -81,8 +118,12 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
   const isHdrMaster = Boolean(packet.last_hdr_mosaic);
   const hasBrackets = (packet.bracket_count ?? 1) > 1 || packet.history.some((h) => (h.brackets?.length ?? 0) > 1);
   const presetList = presets.length > 0 ? presets : FALLBACK_PRESETS;
+  const scannerList = scannerProfiles.length > 0 ? scannerProfiles : FALLBACK_SCANNERS;
   const currentPresetId = packet.darktable_preset || "auto_color";
   const currentPreset = presetList.find((p) => p.id === currentPresetId) || presetList[0];
+  const currentScannerId = packet.scanner_profile || "noritsu_hs1800";
+  const currentScanner = scannerList.find((s) => s.id === currentScannerId) || scannerList[0];
+  const lockedDmin = packet.locked_dmin_rgb && packet.locked_dmin_rgb.length === 3 ? packet.locked_dmin_rgb : null;
   const filteredPresets = presetList.filter((p) => {
     if (brandFilter === "all") return true;
     if (brandFilter === "bw") return p.is_bw || p.brand === "bw";
@@ -283,23 +324,95 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
           </div>
         </div>
 
-        {/* Step B: Darktable Film Stock Presets */}
+        {/* Step B: Physical Density-Domain Scanner & Film Stock Presets */}
         <div className="card">
           <div className="spread" style={{ marginBottom: 6 }}>
             <div className="row" style={{ gap: 6 }}>
               <Palette size={15} />
-              <strong>B · 胶卷去色罩出片（negadoctor）</strong>
+              <strong>B · 物理密度域去色罩出片</strong>
             </div>
-            <span className={`badge ${darktable?.cli ? "ok" : "muted"}`}>
-              {darktable?.cli ? "后台引擎就绪" : "未装 Darktable"}
-            </span>
+            <span className="badge ok">密度引擎就绪</span>
           </div>
 
-          {!darktable?.cli && (
-            <div className="note-box" style={{ marginBottom: 8 }}>
-              运行 <code className="mono">{darktable?.install_hint || "brew install --cask darktable"}</code> 安装后即可零手动后台出片。
+          <div className="muted" style={{ fontSize: 11.5, marginBottom: 6 }}>
+            扫描仪色彩内核（对数密度域 3×3 染料解串扰 + RA-4 曲线）：
+          </div>
+          <div className="brand-filter-bar" style={{ marginBottom: 6 }}>
+            {scannerList.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                disabled={lock}
+                className={`brand-pill ${currentScannerId === s.id ? "active" : ""}`}
+                onClick={() => onSelectScannerProfile(s.id)}
+                title={s.description}
+              >
+                {s.short_label}
+              </button>
+            ))}
+          </div>
+          <div className="muted" style={{ fontSize: 11, marginBottom: 8 }}>
+            {currentScanner.description}
+          </div>
+
+          {/* Roll-Lock Dmin + Emulsion-Up Horizontal Flip */}
+          <div
+            className="note-box"
+            style={{
+              marginBottom: 9,
+              padding: "7px 9px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <div className="spread" style={{ gap: 6 }}>
+              <span style={{ fontSize: 11.5 }}>
+                {lockedDmin ? (
+                  <>
+                    <Lock size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                    整卷片基已锁：
+                    <code className="mono">{lockedDmin.map((v) => v.toFixed(3)).join(" / ")}</code>
+                  </>
+                ) : (
+                  <span className="muted">整卷片基：逐格自动估算（可锁定防夜景/雪景漂移）</span>
+                )}
+              </span>
+              {lockedDmin ? (
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={lock}
+                  style={{ padding: "2px 7px", fontSize: 11 }}
+                  onClick={onClearRollDmin}
+                >
+                  <Unlock size={11} />
+                  解锁
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={lock || (!hasMosaic && !packet.last_dmin_rgb)}
+                  style={{ padding: "2px 8px", fontSize: 11 }}
+                  onClick={onLockRollDmin}
+                  title="锁定当前胶片片基 Dmin，连扫同卷下一格自动沿用"
+                >
+                  <Lock size={11} />
+                  锁定给整卷
+                </button>
+              )}
             </div>
-          )}
+            <label className="row muted" style={{ cursor: "pointer", fontSize: 11.5 }}>
+              <input
+                type="checkbox"
+                checked={Boolean(packet.flip_horizontal)}
+                disabled={lock}
+                onChange={(e) => onToggleFlipHorizontal(e.target.checked)}
+              />
+              <FlipHorizontal2 size={12} />
+              药膜面翻拍 · 导出正片与 XDR 时自动水平镜像回正
+            </label>
+          </div>
 
           <div className="brand-filter-bar" style={{ marginBottom: 7 }}>
             {(
@@ -349,23 +462,22 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
             <input
               type="checkbox"
               checked={packet.auto_grade_darktable ?? true}
-              disabled={!darktable?.cli}
               onChange={(e) => onToggleAutoGrade(e.target.checked)}
             />
-            拼接后自动套用所选胶卷预设后台出片
+            拼接后自动套用所选扫描仪内核与胶卷预设出片
           </label>
 
           <div className="form-grid">
             <button
               className="accent"
-              disabled={!hasMosaic || !darktable?.cli || lock}
+              disabled={!hasMosaic || lock}
               onClick={() => onGradePreset(currentPresetId, "tiff16")}
             >
               <Wand2 size={14} />
               出片 16-bit TIFF
             </button>
             <button
-              disabled={!hasMosaic || !darktable?.cli || lock}
+              disabled={!hasMosaic || lock}
               onClick={() => onGradePreset(currentPresetId, "jpeg")}
             >
               <Sparkles size={14} />

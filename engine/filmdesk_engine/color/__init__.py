@@ -11,19 +11,29 @@ from .darktable import (
     open_in_darktable,
     pack_negadoctor_params,
 )
+from .density_engine import (
+    SCANNER_PROFILES,
+    estimate_dmin_from_file,
+    grade_with_density_engine,
+    list_scanner_profiles,
+)
 from .xdr import export_xdr_avif, export_xdr_pq_png
 
 __all__ = [
     "FILM_STOCK_PRESETS",
+    "SCANNER_PROFILES",
     "build_negadoctor_xmp",
     "detect_darktable",
+    "estimate_dmin_from_file",
     "estimate_negadoctor_params",
     "export_with_darktable_cli",
     "export_xdr_avif",
     "export_xdr_pq_png",
     "generate_quick_negative_preview",
     "grade_with_darktable_preset",
+    "grade_with_density_engine",
     "list_film_stock_presets",
+    "list_scanner_profiles",
     "open_in_darktable",
     "pack_negadoctor_params",
 ]

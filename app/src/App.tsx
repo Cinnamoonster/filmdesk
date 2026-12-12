@@ -15,6 +15,7 @@ import type {
   EnginePacket,
   FilmStockPreset,
   ProbeReport,
+  ScannerProfile,
   SessionSummary,
 } from "./types";
 
@@ -54,6 +55,7 @@ export default function App() {
   const [conflicts, setConflicts] = useState<ConflictProcess[]>([]);
   const [darktable, setDarktable] = useState<DarktableStatus | null>(null);
   const [presets, setPresets] = useState<FilmStockPreset[]>([]);
+  const [scannerProfiles, setScannerProfiles] = useState<ScannerProfile[]>([]);
   const [previewRev, setPreviewRev] = useState<number>(1);
   const [errorBanner, setErrorBanner] = useState<string>("");
   const [toast, setToast] = useState<{ text: string; file?: string } | null>(null);
@@ -100,6 +102,9 @@ export default function App() {
       setConflicts(devRes.conflicts);
       setDarktable(dtRes);
       setPresets(presetRes.presets);
+      if (presetRes.scanner_profiles) {
+        setScannerProfiles(presetRes.scanner_profiles);
+      }
     } catch {
       // ignore transient errors during reconnect
     }
@@ -477,6 +482,7 @@ export default function App() {
               packet={packet}
               darktable={darktable}
               presets={presets}
+              scannerProfiles={scannerProfiles}
               previewUrl={
                 packet?.last_preview && clientRef.current
                   ? clientRef.current.previewImageUrl(packet.last_preview, previewRev)
@@ -497,6 +503,44 @@ export default function App() {
                 runCmd({ cmd: "join" });
               }}
               onOpenFolder={(p) => openFolderNative(p)}
+              onSelectScannerProfile={async (profileId) => {
+                setErrorBanner("");
+                try {
+                  await clientRef.current?.setScannerProfile(profileId);
+                } catch (err) {
+                  setErrorBanner(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onToggleFlipHorizontal={async (enabled) => {
+                setErrorBanner("");
+                try {
+                  await clientRef.current?.setFlipHorizontal(enabled);
+                } catch (err) {
+                  setErrorBanner(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onLockRollDmin={async () => {
+                setErrorBanner("");
+                try {
+                  const res = await clientRef.current?.lockRollDmin();
+                  if (res?.ok) {
+                    setToast({
+                      text: `已锁定整卷片基 Dmin（${res.locked_dmin_rgb.map((v) => v.toFixed(3)).join(" / ")}）`,
+                    });
+                  }
+                } catch (err) {
+                  setErrorBanner(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onClearRollDmin={async () => {
+                setErrorBanner("");
+                try {
+                  await clientRef.current?.clearRollDmin();
+                  setToast({ text: "已解除整卷片基锁定，恢复逐格自动测算。" });
+                } catch (err) {
+                  setErrorBanner(err instanceof Error ? err.message : String(err));
+                }
+              }}
               onSelectPreset={(presetId) => runCmd({ cmd: "set_darktable_preset", preset_id: presetId })}
               onToggleAutoGrade={(enabled) => runCmd({ cmd: "set_auto_grade_darktable", enabled })}
               onGradePreset={async (presetId, format) => {
@@ -510,7 +554,7 @@ export default function App() {
                   if (res?.ok) {
                     setPreviewRev((n) => n + 1);
                     setToast({
-                      text: `Darktable 去色罩完成（${res.preset_label}）：${res.output.split("/").pop()}`,
+                      text: `去色罩出片完成（${res.preset_label}）：${res.output.split("/").pop()}`,
                       file: res.output,
                     });
                   }
