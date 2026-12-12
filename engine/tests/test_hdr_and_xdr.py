@@ -565,3 +565,30 @@ def test_expanded_film_presets_fuji_c400_and_xdr_preset_sync(tmp_path):
     # B&W preset XDR output must have identical R == G == B monochrome code values
     np.testing.assert_allclose(bw_rgb[:, :, 0], bw_rgb[:, :, 1], atol=2)
     np.testing.assert_allclose(bw_rgb[:, :, 1], bw_rgb[:, :, 2], atol=2)
+
+
+def test_xdr_pedestal_subtraction_delivers_true_darkroom_blacks_not_milky_grey(tmp_path):
+    """Real C-41 scans with narrow ~0.85 optical density range must have < 2.5 nit shadows, not ~13 nit grey."""
+    h, w = 180, 260
+    dmin = np.array([0.50, 0.58, 0.20], dtype=np.float32)
+    # Realistic C-41 core optical density spanning 0.08 (shadow fog) to 0.92 (clouds)
+    dens_x = np.linspace(0.08, 0.92, w, dtype=np.float32)[None, :, None]
+    slopes = np.array([0.82, 1.00, 1.18], dtype=np.float32)[None, None, :]
+    neg = np.broadcast_to(dmin[None, None, :] * np.power(10.0, -dens_x * slopes), (h, w, 3)).copy()
+    # Add a muted green pine strip in midtones to verify chroma restoration
+    neg[60:120, 80:140, 1] *= 0.84
+
+    src = tmp_path / 'realistic_c41.tif'
+    tif.imwrite(src, neg, photometric='rgb')
+    res = xdr.export_xdr_pq_png(src, peak_nits=1000.0, preset_id='fuji_superia_400')
+    rgb = cv.imread(res['xdr_png'], cv.IMREAD_UNCHANGED)[..., ::-1]
+    nits = _pq_decode(rgb)
+    core_luma = nits[int(h * 0.15) : int(h * 0.85), int(w * 0.15) : int(w * 0.85)] @ np.array([0.2627, 0.6780, 0.0593])
+
+    # Deepest core shadows must drop cleanly into darkroom black (< 2.5 nits), never floating at >10 nits
+    assert float(np.percentile(core_luma, 1.0)) < 2.5
+    # Bright highlights must still reach ~200+ nits paper white
+    assert float(np.percentile(core_luma, 95.0)) > 175.0
+    # Green foliage patch must be distinctly greener than red/blue
+    pine_nits = nits[90, 110]
+    assert pine_nits[1] > pine_nits[0] * 1.25 and pine_nits[1] > pine_nits[2] * 1.25

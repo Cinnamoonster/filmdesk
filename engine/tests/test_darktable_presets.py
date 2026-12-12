@@ -93,3 +93,35 @@ def test_estimate_negadoctor_invalid_preset_raises(tmp_path: Path):
     src = _write_synthetic_negative_tiff(tmp_path / "neg.tif")
     with pytest.raises(ValueError, match="不支持的胶卷预设"):
         estimate_negadoctor_params(src, preset_id="nonexistent_film")
+
+
+def test_c41_chroma_restoration_boosts_color_and_preserves_neutrals():
+    from filmdesk_engine.color.xdr import restore_c41_chroma_linear
+
+    # 1. Pure neutral ramp must stay strictly neutral (zero color cast introduced)
+    greys = np.linspace(0.0, 1.0, 32, dtype=np.float32)[:, None]
+    neutral_patch = np.repeat(greys[None, :, :], 3, axis=2)
+    out_neutral = restore_c41_chroma_linear(neutral_patch, sat_mult=1.50, ref_white=1.0)
+    np.testing.assert_allclose(out_neutral[:, :, 0], out_neutral[:, :, 1], atol=1e-4)
+    np.testing.assert_allclose(out_neutral[:, :, 1], out_neutral[:, :, 2], atol=1e-4)
+
+    # 2. Desaturated raw-Bayer C-41 foliage green & sky blue must gain meaningful chroma
+    muted = np.array(
+        [
+            [[0.16, 0.22, 0.14], [0.34, 0.42, 0.48]],
+        ],
+        dtype=np.float32,
+    )
+    restored = restore_c41_chroma_linear(muted, sat_mult=1.48, ref_white=1.0)
+    assert np.all(np.isfinite(restored)) and np.all(restored >= 0.0)
+    old_spread = muted.max(axis=-1) - muted.min(axis=-1)
+    new_spread = restored.max(axis=-1) - restored.min(axis=-1)
+    assert np.all(new_spread > old_spread * 1.35)
+
+
+def test_estimate_negadoctor_uses_ra4_paper_gamma_and_positive_fog_offset(tmp_path: Path):
+    src = _write_synthetic_negative_tiff(tmp_path / "neg_ra4.tif", dtype=np.float32)
+    est = estimate_negadoctor_params(src, preset_id="fuji_c400")
+    assert 3.2 <= est["gamma"] <= 4.3
+    assert est["offset"] >= 0.0
+    assert 0.45 <= est["d_max"] <= 1.85

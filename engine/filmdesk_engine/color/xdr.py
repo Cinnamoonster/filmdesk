@@ -24,8 +24,75 @@ _SRGB_TO_2020 = np.array([
     [0.0690973, 0.9195404, 0.0113623],
     [0.0163914, 0.0880133, 0.8955953],
 ], dtype=np.float32)
+_LUMA_709 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
 _LUMA_2020 = np.array([0.2627, 0.6780, 0.0593], dtype=np.float32)
-_GAMMA_FILM = 1.5
+_GAMMA_FILM = 1.55
+
+# Row-normalized C-41 dye + unprofiled Bayer CFA cross-talk unmixing matrix in linear positive light.
+# Each row sums strictly to 1.0 so neutral greys (R == G == B) remain 100% invariant.
+C41_DYE_UNMIX = np.array([
+    [1.30, -0.23, -0.07],
+    [-0.13, 1.26, -0.13],
+    [-0.06, -0.24, 1.30],
+], dtype=np.float32)
+
+# Oklab perceptual forward / inverse matrices (Björn Ottosson) for hue-linear chroma restoration.
+_OKLAB_M1 = np.array([
+    [0.4122214708, 0.5363325363, 0.0514459929],
+    [0.2119034982, 0.6806995451, 0.1073969566],
+    [0.0883024619, 0.2817188376, 0.6299787005],
+], dtype=np.float32)
+_OKLAB_M2 = np.array([
+    [0.2104542553, 0.7936177850, -0.0040720468],
+    [1.9779984951, -2.4285922050, 0.4505937099],
+    [0.0259040371, 0.7827717662, -0.8086757660],
+], dtype=np.float32)
+_OKLAB_M1_INV = np.linalg.inv(_OKLAB_M1).astype(np.float32)
+_OKLAB_M2_INV = np.linalg.inv(_OKLAB_M2).astype(np.float32)
+
+
+def restore_c41_chroma_linear(
+    lin_rgb: np.ndarray,
+    sat_mult: float = 1.42,
+    ref_white: float = 1.0,
+) -> np.ndarray:
+    """Restore authentic C-41 color saturation from unprofiled Bayer-RAW density inversion.
+
+    Combines row-normalized dye/CFA spectral cross-talk unmixing with an Oklab perceptual
+    vibrance envelope that protects deep shadow grain and rolls off smoothly near paper white
+    so clouds and neutral greys stay crisp and color-cast-free.
+    """
+    scale = max(float(ref_white), 1e-6)
+    norm = np.maximum(lin_rgb.astype(np.float32, copy=False) / scale, 0.0)
+
+    # 1. Neutral-preserving spectral cross-talk unmixing across midtones
+    luma = (norm @ _LUMA_709)[..., None]
+    w_mid = np.clip((luma - 0.006) / 0.035, 0.25, 1.0) * np.clip((1.05 - luma) / 0.35, 0.20, 1.0)
+    unmixed = norm @ C41_DYE_UNMIX.T
+    # Prevent negative channel excursions while preserving unbounded >1.0 HDR highlights
+    norm = np.maximum(norm * (1.0 - w_mid) + unmixed * w_mid, 0.0)
+
+    if abs(float(sat_mult) - 1.0) <= 1e-3:
+        return (norm * scale).astype(np.float32, copy=False)
+
+    # 2. Hue-linear Oklab chroma & vibrance expansion
+    lms = np.maximum(norm @ _OKLAB_M1.T, 0.0)
+    lab = np.cbrt(lms) @ _OKLAB_M2.T
+    L = lab[..., 0]
+    a = lab[..., 1]
+    b = lab[..., 2]
+    chroma = np.sqrt(a * a + b * b)
+
+    shadow_env = np.clip((L - 0.08) / 0.16, 0.35, 1.0)
+    white_env = np.clip((0.98 - L) / 0.22, 0.15, 1.0)
+    vib_guard = 1.0 / (1.0 + np.power(chroma / 0.15, 2.0))
+    gain = 1.0 + (float(sat_mult) - 1.0) * shadow_env * white_env * (0.55 + 0.45 * vib_guard)
+
+    lab[..., 1] = a * gain
+    lab[..., 2] = b * gain
+    lms_out = np.power(np.maximum(lab @ _OKLAB_M2_INV.T, 0.0), 3.0)
+    out = np.maximum(lms_out @ _OKLAB_M1_INV.T, 0.0)
+    return (out * scale).astype(np.float32, copy=False)
 
 
 def _validate_luminance(peak_nits: float, paper_white_nits: float = 203.0) -> None:
@@ -85,33 +152,39 @@ def _detect_holder_border_mask(
     """Detect an opaque physical film-holder frame connected to the outer mosaic boundary.
 
     On real negative scans, the black plastic holder outside the film frame has near-zero
-    transmission (10-40x darker than the brightest highlight inside the actual photograph).
-    Without masking, negative inversion turns that plastic border into a 1000-nit white glare.
+    transmission (10-40x darker than the brightest highlight inside the actual photograph),
+    or weak achromatic lens-flare scatter (where R/G lack the orange base and remain far below
+    core R/G transmission). Without masking, negative inversion turns that plastic border into
+    a blinding white glare around the positive image.
     """
     sh, sw = sample.shape[:2]
     if sh < 32 or sw < 32:
         return None
-    # Threshold strictly below 45% of the minimum (densest highlight) transmission in the photo core
-    thr = np.minimum(core_p005 * 0.45, 0.075)
-    if np.all(thr <= 1e-4):
+    thr_rgb = np.minimum(core_p005 * 0.55, 0.095)
+    rg_thr = min(float(np.mean(core_p005[:2])) * 0.48, 0.075)
+    if np.all(thr_rgb <= 1e-4) and rg_thr <= 1e-4:
         return None
-    cand = non_empty & np.all(sample < thr[None, None, :], axis=-1)
+    cand_rgb = np.all(sample < thr_rgb[None, None, :], axis=-1)
+    # Catch lens-flared black plastic holder tabs (achromatic grey scatter where R & G are dark
+    # even if B slightly exceeds the orange-masked blue highlight floor)
+    cand_rg = (sample[..., :2].mean(axis=-1) < rg_thr) & (sample[..., 2] < 0.065)
+    cand = non_empty & (cand_rgb | cand_rg)
     if not cand.any():
         return None
 
-    # Only activate when the outer 4% perimeter has substantial opaque holder coverage (>8%)
-    by = max(1, int(sh * 0.04))
-    bx = max(1, int(sw * 0.04))
+    # Only activate when the outer 5% perimeter has substantial opaque holder coverage (>6%)
+    by = max(1, int(sh * 0.05))
+    bx = max(1, int(sw * 0.05))
     perim = np.zeros((sh, sw), dtype=bool)
     perim[:by, :] = perim[-by:, :] = perim[:, :bx] = perim[:, -bx:] = True
     perim_non_empty = perim & non_empty
     if int(perim_non_empty.sum()) < 32:
         return None
-    if float((cand & perim).sum()) / float(perim_non_empty.sum()) < 0.08:
+    if float((cand & perim).sum()) / float(perim_non_empty.sum()) < 0.06:
         return None
 
     # Keep only components 8-connected to the outer perimeter (or empty-canvas boundary)
-    empty_dilated = cv.dilate((~non_empty).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    empty_dilated = cv.dilate((~non_empty).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
     seeds = cand & (perim | empty_dilated)
     if not seeds.any():
         return None
@@ -123,11 +196,11 @@ def _detect_holder_border_mask(
     if seed_ids.size == 0:
         return None
     holder = np.isin(labels, seed_ids)
-    # Absorb the beveled/soft-focus inner lip of the plastic film holder, but never intrude into core
-    lip_px = max(3, int(round(min(sh, sw) * 0.010)))
-    holder_u8 = cv.morphologyEx(holder.astype(np.uint8) * 255, cv.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    # Absorb the beveled/soft-focus inner lip of the plastic film holder, never intruding into core
+    lip_px = max(3, int(round(min(sh, sw) * 0.012)))
+    holder_u8 = cv.morphologyEx(holder.astype(np.uint8) * 255, cv.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     holder_u8 = cv.dilate(holder_u8, cv.getStructuringElement(cv.MORPH_ELLIPSE, (lip_px * 2 + 1, lip_px * 2 + 1)))
-    holder_u8[int(sh * 0.16) : int(sh * 0.84), int(sw * 0.16) : int(sw * 0.84)] = 0
+    holder_u8[int(sh * 0.12) : int(sh * 0.88), int(sw * 0.11) : int(sw * 0.89)] = 0
     blur_k = max(9, (lip_px | 1) * 2 + 1)
     keep_weight = 1.0 - (cv.GaussianBlur(holder_u8.astype(np.float32), (blur_k, blur_k), lip_px * 0.6) / 255.0)
     return np.clip(keep_weight, 0.0, 1.0)
@@ -185,7 +258,9 @@ def export_xdr_pq_png(
     is_bw_preset = bool(preset_cfg and int(preset_cfg.get("film_stock", 1)) == 0)
     wb_hi_bias = np.array(preset_cfg.get("wb_high_bias", (1.0, 1.0, 1.0)), dtype=np.float32) if preset_cfg else np.ones(3, dtype=np.float32)
     wb_lo_bias = np.array(preset_cfg.get("wb_low_bias", (1.0, 1.0, 1.0)), dtype=np.float32) if preset_cfg else np.ones(3, dtype=np.float32)
-    gamma_scale = float(preset_cfg.get("gamma", 2.05)) / 2.05 if preset_cfg else 1.0
+    gamma_scale = float(preset_cfg.get("gamma", 3.58)) / 3.58 if preset_cfg else 1.0
+    sat_mult = float(preset_cfg.get("sat_mult", 1.42)) if preset_cfg else 1.42
+    toe_pedestal = 0.0
 
     if negative:
         if not valid.any():
@@ -210,25 +285,32 @@ def export_xdr_pq_png(
         holder_keep_sub = _detect_holder_border_mask(sample, non_empty, core_p005)
 
         core_density = np.maximum(0.0, -np.log10(np.clip(core_px / dmin[None, :], 1e-5, 2.0)))
-        d_lo = np.percentile(core_density, 2.0, axis=0).astype(np.float32)
+        d_lo = np.percentile(core_density, 1.5, axis=0).astype(np.float32)
         d_hi = np.percentile(core_density, 98.5, axis=0).astype(np.float32)
         spans = np.maximum(d_hi - d_lo, 0.12)
         mean_span = float(np.mean(spans))
         # Equalize C-41 per-channel dye gamma slopes (clamped gently to preserve genuine scene tints)
         slope_norm = np.clip(mean_span / spans, 0.68, 1.48).astype(np.float32)
-        # Only subtract shadow base-fog offset when noticeable fog exists (>0.03 density)
-        d_floor = np.where(d_lo > 0.03, d_lo * 0.94, 0.0).astype(np.float32)
-        base_g = 1.65 * gamma_scale if preset_cfg else 1.65
+        # Subtract base-fog density offset so deep shadows sit near d=0
+        d_floor = np.where(d_lo > 0.02, d_lo * 0.86, 0.0).astype(np.float32)
+        base_g = _GAMMA_FILM * gamma_scale
         ch_gamma = (base_g * slope_norm).astype(np.float32)
 
         adj_core_d = np.maximum(0.0, core_density - d_floor[None, :])
-        sample_scene = np.power(10.0, adj_core_d * ch_gamma[None, :]).astype(np.float32)
+        # Subtract the 10^0 == 1.0 pedestal so shadow density 0 maps to true darkroom black (~0.3 nits)
+        # instead of floating at ~13 nits milky grey!
+        sample_scene = np.maximum(0.0, np.power(10.0, adj_core_d * ch_gamma[None, :]) - 1.0).astype(np.float32)
+        raw_anchor = max(float(np.percentile((sample_scene @ _SRGB_TO_2020.T) @ _LUMA_2020, 92)), 1e-6)
+        toe_pedestal = 0.0015 * raw_anchor
+        sample_scene = sample_scene + toe_pedestal
         if is_bw_preset:
-            mono = sample_scene @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+            mono = sample_scene @ _LUMA_709
             sample_scene = np.repeat(mono[:, None], 3, axis=1)
-        sample_scene = sample_scene @ _SRGB_TO_2020.T
+        else:
+            sample_scene = restore_c41_chroma_linear(sample_scene, sat_mult=sat_mult, ref_white=raw_anchor)
+        sample_2020 = sample_scene @ _SRGB_TO_2020.T
         # Anchor 92nd-percentile core photo highlight to paper_white_nits (203 nits)
-        anchor = max(float(np.percentile(sample_scene @ _LUMA_2020, 92)), 1e-8)
+        anchor = max(float(np.percentile(sample_2020 @ _LUMA_2020, 92)), 1e-8)
 
     full_h, full_w = img.shape[:2]
     encoded = np.empty(img.shape, dtype=np.uint16)
@@ -242,15 +324,17 @@ def export_xdr_pq_png(
         if negative:
             dens = np.maximum(0.0, -np.log10(np.clip(linear / dmin[None, None, :], 1e-5, 2.0)))
             adj_d = np.maximum(0.0, dens - d_floor[None, None, :])
-            scene = np.power(10.0, adj_d * ch_gamma[None, None, :]).astype(np.float32)
+            scene = (np.maximum(0.0, np.power(10.0, adj_d * ch_gamma[None, None, :]) - 1.0) + toe_pedestal).astype(np.float32)
             if is_bw_preset:
-                mono = scene @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+                mono = scene @ _LUMA_709
                 scene = np.repeat(mono[..., None], 3, axis=-1)
-            elif preset_cfg is not None:
-                # Smoothly blend film-stock shadow tint into highlight tint across relative brightness
-                rel_y = np.clip((scene @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)) / anchor, 0.0, 1.0)[..., None]
-                tint = wb_lo_bias[None, None, :] * (1.0 - rel_y) + wb_hi_bias[None, None, :] * rel_y
-                scene = scene * tint
+            else:
+                if preset_cfg is not None:
+                    # Smoothly blend film-stock shadow tint into highlight tint across relative brightness
+                    rel_y = np.clip((scene @ _LUMA_709) / anchor, 0.0, 1.0)[..., None]
+                    tint = wb_lo_bias[None, None, :] * (1.0 - rel_y) + wb_hi_bias[None, None, :] * rel_y
+                    scene = scene * tint
+                scene = restore_c41_chroma_linear(scene, sat_mult=sat_mult, ref_white=anchor)
         else:
             scene = linear
         rgb_nits = np.maximum(0.0, (scene @ _SRGB_TO_2020.T) * (paper_white_nits / anchor))
