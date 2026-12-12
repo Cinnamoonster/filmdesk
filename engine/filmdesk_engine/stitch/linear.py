@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
+import cv2 as cv
 import numpy as np
 import rawpy
 import tifffile
@@ -17,9 +18,61 @@ from ..config import SUPPORTED_RAW_EXTS
 from .mosaic import stitch_tiff_folder
 
 
+def build_flat_field(source_path: str | Path, output_path: str | Path | None = None) -> np.ndarray:
+    """Measure each sensor channel independently in the unrotated linear frame."""
+    src = Path(source_path).expanduser()
+    if src.suffix.lower() in (".tif", ".tiff"):
+        flat = tifffile.imread(src)
+        if flat.ndim != 3 or flat.shape[2] != 3 or flat.dtype not in (np.uint16, np.float32):
+            raise ValueError("平场 TIFF 必须是 16-bit 或 float32 线性 RGB。")
+        if not np.isfinite(flat).all() or flat.min() < 0:
+            raise ValueError("平场 TIFF 含无效亮度。")
+    elif src.suffix.upper() in SUPPORTED_RAW_EXTS:
+        flat = decode_linear_frame(src)
+    else:
+        raise ValueError("请使用空白灯板 RAW 或线性 TIFF。")
+
+    # Area-average before the wide Gaussian so its cost stays bounded on camera RAWs.
+    h, w = flat.shape[:2]
+    scale = min(1.0, 640 / max(h, w))
+    sh, sw = max(1, round(h * scale)), max(1, round(w * scale))
+    small = cv.resize(flat, (sw, sh), interpolation=cv.INTER_AREA).astype(np.float32)
+    smooth = cv.GaussianBlur(small, (0, 0), max(2.0, min(sh, sw) * 0.025))
+    dy, dx = sh * 2 // 5, sw * 2 // 5
+    center = np.median(smooth[dy:sh - dy, dx:sw - dx], axis=(0, 1))
+    if not np.isfinite(center).all() or np.any(center <= 0):
+        raise ValueError("平场中心过暗，请检查灯板和曝光。")
+    gain = np.clip(center / np.maximum(smooth, center * 0.5), 0.5, 2.0)
+    gain = cv.resize(gain, (w, h), interpolation=cv.INTER_LINEAR)
+    np.clip(gain, 0.5, 2.0, out=gain)
+    if output_path is not None:
+        dst = Path(output_path)
+        with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".flat-") as work:
+            tmp = Path(work) / "flat_field.npy"
+            np.save(tmp, gain, allow_pickle=False)
+            os.replace(tmp, dst)
+    return gain
+
+
+def load_flat_field(path: str | Path | None) -> np.ndarray | None:
+    """Ignore missing, corrupt or incompatible calibration files."""
+    if not path or not Path(path).is_file() or Path(path).is_symlink():
+        return None
+    try:
+        gain = np.load(path, allow_pickle=False, mmap_mode="r")
+        if (isinstance(gain, np.ndarray) and gain.dtype == np.float32
+                and gain.ndim == 3 and gain.shape[2] == 3 and gain.size
+                and gain.min() >= 0.5 and gain.max() <= 2.0):
+            return gain
+    except (OSError, ValueError, EOFError):
+        pass
+    return None
+
+
 def decode_linear_frame(
     path: Path,
     expected_size: tuple[int, int] | None = None,
+    flat_field: np.ndarray | None = None,
 ) -> np.ndarray:
     """Decode one full-resolution Bayer RAW into 16-bit linear RGB with unity channel gains."""
     with rawpy.imread(str(path)) as raw:
@@ -49,12 +102,18 @@ def decode_linear_frame(
         tw, th = expected_size
         if tw <= w <= tw + 96 and th <= h <= th + 96:
             x0, y0 = (w - tw) // 2, (h - th) // 2
-            return np.ascontiguousarray(pix[y0 : y0 + th, x0 : x0 + tw])
-        if (w, h) != (tw, th):
+            pix = pix[y0 : y0 + th, x0 : x0 + tw]
+        else:
             raise ValueError(f"{path.name} 解码尺寸 {w}×{h} 与本组基准 {tw}×{th} 不一致。")
     elif 5616 <= w <= 5680 and 3744 <= h <= 3808:
         x0, y0 = (w - 5616) // 2, (h - 3744) // 2
-        return np.ascontiguousarray(pix[y0 : y0 + 3744, x0 : x0 + 5616])
+        pix = pix[y0 : y0 + 3744, x0 : x0 + 5616]
+
+    if flat_field is not None:
+        h, w = pix.shape[:2]
+        if flat_field.shape[:2] != (h, w):
+            flat_field = cv.resize(flat_field, (w, h), interpolation=cv.INTER_LINEAR)
+        return cv.multiply(pix, flat_field, dtype=cv.CV_16U)
 
     return np.ascontiguousarray(pix)
 
@@ -62,6 +121,7 @@ def decode_linear_frame(
 def process_linear_stitch(
     folder: str | Path,
     notify: Callable[[str], None] = print,
+    flat_field_path: str | Path | None = None,
 ) -> Path:
     """Decode all RAW tiles in a completed session to linear 16-bit TIFF and stitch them."""
     src = Path(folder).expanduser().resolve()
@@ -93,9 +153,12 @@ def process_linear_stitch(
     if rows != stems:
         raise ValueError("TileConfiguration.txt 坐标行与拍摄记录未一一对应。")
 
-    # Check if an existing linear-* subfolder already has all decoded TIFFs without a mosaic.tif
+    # Calibrated tiles must never be reused after switching or clearing a master.
+    flat = load_flat_field(flat_field_path)
     reusable_dir: Path | None = None
     for cand in sorted(src.glob("linear-*"), reverse=True):
+        if flat is not None or cand.name.startswith("linear-flat-"):
+            continue
         if not cand.is_dir() or (cand / "mosaic.tif").exists():
             continue
         if all((cand / f"{stem}.tif").is_file() for stem in stems):
@@ -119,13 +182,13 @@ def process_linear_stitch(
 
     # Probe first frame to obtain dynamic target size & disk space requirement.
     notify("正在解析首张 RAW 尺寸与空间需求…")
-    first_pic = decode_linear_frame(raw_files[0])
+    first_pic = decode_linear_frame(raw_files[0], flat_field=flat)
     th, tw = first_pic.shape[:2]
     need = tw * th * 6 * len(stems) + 250_000_000
     if shutil.disk_usage(src).free < need:
         raise OSError(f"中间 TIFF 与结果预计需要约 {need / 1e9:.1f} GB 可用空间，请先清理磁盘。")
 
-    out = Path(tempfile.mkdtemp(prefix="linear-", dir=src))
+    out = Path(tempfile.mkdtemp(prefix="linear-flat-" if flat is not None else "linear-", dir=src))
     # Rewrite TileConfiguration.txt in linear subfolder using exact decoded width so initial guesses match.
     px_per_mm = tw / float(plan["mm"])
     lines = [f"# FilmDesk Linear | unrotated {tw} by {th} pixels", "dim = 2", ""]
@@ -141,7 +204,7 @@ def process_linear_stitch(
 
     for idx, (stem, raw_path) in enumerate(zip(stems, raw_files), 1):
         notify(f"{out.name} · 线性解码 {idx} / {len(stems)}")
-        pic = first_pic if idx == 1 else decode_linear_frame(raw_path, expected_size=(tw, th))
+        pic = first_pic if idx == 1 else decode_linear_frame(raw_path, expected_size=(tw, th), flat_field=flat)
         tmp = out / f"{stem}.part"
         tifffile.imwrite(tmp, pic, photometric="rgb", planarconfig="contig", metadata=None)
         os.replace(tmp, out / f"{stem}.tif")

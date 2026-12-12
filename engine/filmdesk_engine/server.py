@@ -147,11 +147,17 @@ class ScannerProfilePayload(BaseModel):
     scanner_profile: str
 
 
-class FlipHorizontalPayload(BaseModel):
+class TogglePayload(BaseModel):
     enabled: bool
 
 
-class LockDminPayload(BaseModel):
+class AdjustPayload(BaseModel):
+    exposure_ev: float | None = None
+    warmth: float | None = None
+    tint: float | None = None
+
+
+class SourcePathPayload(BaseModel):
     source_path: str | None = None
 
 
@@ -294,15 +300,61 @@ def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
 
     @app.post("/api/color/flip-horizontal")
     def set_flip_horizontal(
-        payload: FlipHorizontalPayload,
+        payload: TogglePayload,
         x_desk: str | None = Header(default=None),
     ) -> dict[str, Any]:
         require_token(x_desk)
         return engine.set_flip_horizontal(payload.enabled)
 
+    def preview_adjust(**options: Any) -> dict[str, Any]:
+        try:
+            return engine.preview_adjust(**options)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/color/preview-adjust")
+    def adjust_color(payload: AdjustPayload, x_desk: str | None = Header(default=None)) -> dict[str, Any]:
+        require_token(x_desk)
+        return preview_adjust(exposure_ev=payload.exposure_ev, warmth=payload.warmth, tint=payload.tint)
+
+    @app.post("/api/color/reset-adjust")
+    def reset_adjust(x_desk: str | None = Header(default=None)) -> dict[str, Any]:
+        require_token(x_desk)
+        return preview_adjust(exposure_ev=0.0, warmth=0.0, tint=0.0, require_mosaic=False)
+
+    @app.post("/api/color/auto-crop")
+    def set_auto_crop(payload: TogglePayload, x_desk: str | None = Header(default=None)) -> dict[str, Any]:
+        require_token(x_desk)
+        return preview_adjust(auto_crop=payload.enabled, require_mosaic=False)
+
+    @app.post("/api/calibration/flat-field")
+    def build_flat_field(
+        payload: SourcePathPayload | None = None,
+        x_desk: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        require_token(x_desk)
+        try:
+            return engine.build_flat_field(payload.source_path if payload else None)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/calibration/flat-field/clear")
+    def clear_flat_field(x_desk: str | None = Header(default=None)) -> dict[str, Any]:
+        require_token(x_desk)
+        try:
+            return engine.clear_flat_field()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/color/lock-dmin")
     async def lock_roll_dmin(
-        payload: LockDminPayload | None = None,
+        payload: SourcePathPayload | None = None,
         x_desk: str | None = Header(default=None),
     ) -> dict[str, Any]:
         require_token(x_desk)

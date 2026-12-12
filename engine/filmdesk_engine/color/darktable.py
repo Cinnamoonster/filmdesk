@@ -367,15 +367,20 @@ def detect_darktable() -> dict[str, Any]:
     }
 
 
-def _read_linear_subsample(mosaic_tif: Path, max_width: int = 2000) -> tuple[np.ndarray, int, int]:
+def _read_linear_subsample(
+    mosaic_tif: Path, max_width: int = 2000, *, max_side: int | None = None,
+) -> tuple[np.ndarray, int, int]:
     """Read a subsampled float32 linear RGB array (nominal [0..1] for u16, raw linear for f32)."""
     try:
         im = tif.memmap(mosaic_tif, mode="r")
     except ValueError:
         im = tif.imread(mosaic_tif)
     h, w = im.shape[:2]
-    step = max(1, w // max_width)
+    step = max(1, round(max(h, w) / max_side) if max_side else w // max_width)
     raw = im[::step, ::step]
+    if max_side and max(raw.shape[:2]) > max_side:
+        scale = max_side / max(h, w)
+        raw = cv.resize(raw, (max(1, round(w * scale)), max(1, round(h * scale))), interpolation=cv.INTER_AREA)
     if raw.dtype.kind == "f":
         sub = np.maximum(raw.astype(np.float32), 0.0)
     elif raw.dtype == np.uint16:
@@ -753,6 +758,10 @@ def grade_with_darktable_preset(
     flip_horizontal: bool = False,
     locked_dmin: list[float] | tuple[float, float, float] | None = None,
     engine: str = "density",
+    exposure_ev: float = 0.0,
+    warmth: float = 0.0,
+    tint: float = 0.0,
+    auto_crop: bool = False,
 ) -> dict[str, Any]:
     """Zero-touch automated film inversion & export using built-in film stock presets.
 
@@ -772,6 +781,7 @@ def grade_with_darktable_preset(
             output_path=output_path,
             flip_horizontal=flip_horizontal,
             locked_dmin=locked_dmin,
+            exposure_ev=exposure_ev, warmth=warmth, tint=tint, auto_crop=auto_crop,
         )
 
     info = detect_darktable()

@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -210,12 +212,78 @@ def estimate_dmin_from_file(path: str | Path) -> list[float]:
     return estimate_dmin_from_linear_array(sub)
 
 
+def clamp_adjustments(exposure_ev: float, warmth: float, tint: float) -> dict[str, float]:
+    if not all(np.isfinite(v) for v in (exposure_ev, warmth, tint)):
+        raise ValueError("微调参数必须是有限数值。")
+    return {
+        "exposure_ev": float(np.clip(exposure_ev, -1.5, 1.5)),
+        "warmth": float(np.clip(warmth, -1, 1)),
+        "tint": float(np.clip(tint, -1, 1)),
+    }
+
+
+def _adjust_positive(lin: np.ndarray, exposure_ev: float, warmth: float, tint: float) -> np.ndarray:
+    """Apply bounded controls in linear light, preserving neutral Rec.709 luminance."""
+    if not (exposure_ev or warmth or tint):
+        return lin
+    gain = np.array([1 + 0.14 * warmth, 1.0, 1 - 0.14 * warmth], np.float32)
+    gain *= np.array([1 + 0.06 * tint, 1 - 0.12 * tint, 1 + 0.06 * tint], np.float32)
+    gain *= (2.0 ** exposure_ev) / float(gain @ _LUMA_709)
+    return lin * gain
+
+
+def compute_auto_crop_box(
+    mask_sub: np.ndarray, full_w: int, full_h: int,
+) -> tuple[int, int, int, int] | None:
+    """Largest valid rectangle, returned as exclusive pixel bounds (left, top, right, bottom)."""
+    if mask_sub.ndim != 2 or not mask_sub.size or min(full_w, full_h) <= 0:
+        return None
+    valid = mask_sub >= 0.65
+    h, w = valid.shape
+    rows, cols = valid.mean(axis=1), valid.mean(axis=0)
+    if min(rows[0], rows[-1], cols[0], cols[-1]) >= 0.995:
+        return None
+    # Any rectangle covering 35% must span at least 35% in both directions.
+    ys, xs = np.where(rows >= 0.35)[0], np.where(cols >= 0.35)[0]
+    if not len(ys) or not len(xs):
+        return None
+    left, right = int(xs[0]), int(xs[-1]) + 1
+    heights = np.zeros(right - left + 1, dtype=np.int32)
+    best_area, best = 0, None
+    for y in range(int(ys[0]), int(ys[-1]) + 1):
+        heights[:-1] = (heights[:-1] + 1) * valid[y, left:right]
+        # Monotone histogram stack. Visit only transitions between equal-height runs.
+        stack = []
+        for x in [0, *(np.where(heights[1:] != heights[:-1])[0] + 1).tolist()]:
+            start, height = x, int(heights[x])
+            while stack and stack[-1][1] > height:
+                start, prev = stack.pop()
+                area = (x - start) * prev
+                if area > best_area:
+                    best_area = area
+                    best = left + start, y + 1 - prev, left + x, y + 1
+            if height and (not stack or stack[-1][1] < height):
+                stack.append((start, height))
+    if best is None or best_area < 0.35 * w * h:
+        return None
+    x0, y0, x1, y1 = best
+    dx, dy = max(1, round(full_w * 0.004)), max(1, round(full_h * 0.004))
+    x0, x1 = round(x0 * full_w / w) + dx, round(x1 * full_w / w) - dx
+    y0, y1 = round(y0 * full_h / h) + dy, round(y1 * full_h / h) - dy
+    if x0 >= x1 or y0 >= y1 or (x1 - x0) * (y1 - y0) < 0.35 * full_w * full_h:
+        return None
+    return x0, y0, x1, y1
+
+
 def analyze_density_params(
     sub: np.ndarray,
     *,
     scanner_profile: str = "noritsu_hs1800",
     preset_cfg: dict[str, Any] | None = None,
     locked_dmin: list[float] | tuple[float, float, float] | None = None,
+    exposure_ev: float = 0.0,
+    warmth: float = 0.0,
+    tint: float = 0.0,
 ) -> dict[str, Any]:
     """Analyze a linear float32 subsample and compute Beer-Lambert density-domain inversion parameters."""
     if scanner_profile not in SCANNER_PROFILES:
@@ -333,6 +401,7 @@ def analyze_density_params(
         "chroma_denoise": float(prof["chroma_denoise"]),
         "is_bw": is_bw,
         "mask_sub": mask_sub,
+        **clamp_adjustments(exposure_ev, warmth, tint),
     }
 
 
@@ -341,6 +410,9 @@ def invert_linear_strip(
     params: dict[str, Any],
     *,
     unbounded_hdr: bool = False,
+    exposure_ev: float | None = None,
+    warmth: float | None = None,
+    tint: float | None = None,
 ) -> np.ndarray:
     """Invert one linear negative RGB strip through Beer-Lambert density unmixing + RA-4 curve."""
     dmin = params["dmin"]
@@ -381,18 +453,94 @@ def invert_linear_strip(
         wb_hi = params["wb_high_bias"]
         if not (np.allclose(wb_lo, 1.0) and np.allclose(wb_hi, 1.0)):
             rel_y = np.clip(lin @ _LUMA_709, 0.0, 1.0)[..., None]
-            tint = wb_lo[None, None, :] * (1.0 - rel_y) + wb_hi[None, None, :] * rel_y
-            lin = np.maximum(lin * tint, 0.0)
+            bias = wb_lo[None, None, :] * (1.0 - rel_y) + wb_hi[None, None, :] * rel_y
+            lin = np.maximum(lin * bias, 0.0)
         lin = _apply_oklab_chroma_and_denoise(
             lin,
             sat_mult=float(params["sat_mult"]),
             chroma_denoise=float(params["chroma_denoise"]),
             ref_white=1.0,
         )
-        if not unbounded_hdr:
-            lin = np.clip(lin, 0.0, 1.0)
 
+    if not unbounded_hdr:
+        lin = np.clip(lin, 0.0, 1.0)
+    controls = clamp_adjustments(
+        params["exposure_ev"] if exposure_ev is None else exposure_ev,
+        params["warmth"] if warmth is None else warmth,
+        params["tint"] if tint is None else tint,
+    )
+    lin = _adjust_positive(lin, **controls)
+    if not unbounded_hdr and any(controls.values()):
+        lin = np.clip(lin, 0.0, 1.0)
     return lin.astype(np.float32, copy=False)
+
+
+@lru_cache(maxsize=1)
+def _preview_base(
+    src: Path, mtime_ns: int, preset_id: str, scanner_profile: str, locked_dmin: tuple | None,
+) -> tuple[np.ndarray, np.ndarray, list[float]]:
+    """Reuse only the last neutral inversion. Source mtime invalidates a re-stitched mosaic."""
+    from .darktable import FILM_STOCK_PRESETS, _read_linear_subsample
+
+    if preset_id not in FILM_STOCK_PRESETS:
+        raise ValueError(f"不支持的胶卷预设：{preset_id}")
+    sub, _, _ = _read_linear_subsample(src, max_side=1600)
+    h, w = sub.shape[:2]
+    # Keep every pixel for the rendered image. Percentiles need far fewer samples.
+    step = 2 if max(h, w) > 1000 else 1
+    params = analyze_density_params(
+        sub[::step, ::step], scanner_profile=scanner_profile, preset_cfg=FILM_STOCK_PRESETS[preset_id],
+        locked_dmin=locked_dmin,
+    )
+    mask = cv.resize(params["mask_sub"], (w, h), interpolation=cv.INTER_LINEAR)
+    if h * w < 500_000:
+        base = invert_linear_strip(sub, params)
+    else:
+        base = np.empty_like(sub)
+
+        def invert_rows(y: int) -> None:
+            # Include the two neighbouring rows required by the Frontier 5x5 blur.
+            start, end = max(0, y - 2), min(h, y + 128)
+            strip = invert_linear_strip(sub[start:end + 2], params)
+            base[y:end] = strip[y - start:end - start]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(invert_rows, range(0, h, 128)))
+    return base, mask, params["dmin"].tolist()
+
+
+def render_fast_adjusted_preview(
+    mosaic_tif: str | Path,
+    *,
+    preset_id: str = "auto_color",
+    scanner_profile: str = "noritsu_hs1800",
+    locked_dmin: list[float] | tuple[float, float, float] | None = None,
+    flip_horizontal: bool = False,
+    exposure_ev: float = 0.0,
+    warmth: float = 0.0,
+    tint: float = 0.0,
+    auto_crop: bool = False,
+) -> dict[str, Any]:
+    """Render a live positive JPEG without touching full-resolution deliverables."""
+    src = Path(mosaic_tif).expanduser().resolve()
+    controls = clamp_adjustments(exposure_ev, warmth, tint)
+    base, mask, dmin = _preview_base(
+        src, src.stat().st_mtime_ns, preset_id, scanner_profile, tuple(locked_dmin) if locked_dmin else None,
+    )
+    h, w = mask.shape
+    box = compute_auto_crop_box(mask, w, h) if auto_crop else None
+    left, top, right, bottom = box or (0, 0, w, h)
+    lin = _adjust_positive(base[top:bottom, left:right], **controls)
+    srgb = _linear_to_srgb(np.minimum(lin, 1.0) * mask[top:bottom, left:right, None])
+    if flip_horizontal:
+        srgb = srgb[:, ::-1]
+    dst = src.with_name("graded_live_preview.jpg")
+    with tempfile.TemporaryDirectory(dir=src.parent, prefix=".preview-") as work:
+        tmp = Path(work) / dst.name
+        if not cv.imwrite(str(tmp), np.rint(srgb[..., ::-1] * 255).astype(np.uint8), [cv.IMWRITE_JPEG_QUALITY, 92]):
+            raise OSError("写入微调预览失败。")
+        os.replace(tmp, dst)
+    return {"ok": True, "preview_path": str(dst), "dmin_rgb": dmin, "auto_crop": auto_crop, **controls}
 
 
 def grade_with_density_engine(
@@ -404,6 +552,10 @@ def grade_with_density_engine(
     output_path: str | Path | None = None,
     flip_horizontal: bool = False,
     locked_dmin: list[float] | tuple[float, float, float] | None = None,
+    exposure_ev: float = 0.0,
+    warmth: float = 0.0,
+    tint: float = 0.0,
+    auto_crop: bool = False,
 ) -> dict[str, Any]:
     """Strip-streamed 16-bit TIFF or 95% JPEG export using our physical Beer-Lambert density engine."""
     from .darktable import FILM_STOCK_PRESETS, _read_linear_subsample, _write_preview_from_graded_tiff
@@ -421,12 +573,13 @@ def grade_with_density_engine(
         raise FileNotFoundError(f"找不到拼接文件：{src}")
 
     preset = FILM_STOCK_PRESETS[preset_id]
-    sub, w, h = _read_linear_subsample(src, max_width=1600)
+    sub, _, _ = _read_linear_subsample(src, max_width=1600)
     params = analyze_density_params(
         sub,
         scanner_profile=scanner_profile,
         preset_cfg=preset,
         locked_dmin=locked_dmin,
+        exposure_ev=exposure_ev, warmth=warmth, tint=tint,
     )
 
     if output_path:
@@ -445,29 +598,26 @@ def grade_with_density_engine(
     mask_sub = params["mask_sub"]
     sh_sub = mask_sub.shape[0]
 
-    if fmt == "tiff16":
-        out_arr = np.empty((full_h, full_w, 3), dtype=np.uint16)
-    else:
-        out_arr = np.empty((full_h, full_w, 3), dtype=np.uint8)
-
-    for y in range(0, full_h, 256):
-        y_end = min(y + 256, full_h)
-        linear = np.maximum(img[y:y_end, :, :3].astype(np.float32) / divisor, 0.0)
-        pos_lin = invert_linear_strip(linear, params, unbounded_hdr=False)
+    box = compute_auto_crop_box(mask_sub, full_w, full_h) if auto_crop else None
+    left, top, right, bottom = box or (0, 0, full_w, full_h)
+    width, height = right - left, bottom - top
+    out_arr = np.empty((height, width, 3), dtype=np.uint16 if fmt == "tiff16" else np.uint8)
+    for y in range(top, bottom, 256):
+        y_end = min(y + 256, bottom)
+        linear = np.maximum(img[y:y_end, left:right, :3].astype(np.float32) / divisor, 0.0)
+        pos_lin = invert_linear_strip(linear, params)
 
         sy0 = max(0, int(np.floor(y * sh_sub / full_h)))
         sy1 = min(sh_sub, int(np.ceil(y_end * sh_sub / full_h)) + 1)
         strip_mask = cv.resize(mask_sub[sy0:sy1], (full_w, y_end - y), interpolation=cv.INTER_LINEAR)
-        pos_lin = np.clip(pos_lin * strip_mask[..., None], 0.0, 1.0)
-        srgb = _linear_to_srgb(pos_lin)
-
+        srgb = _linear_to_srgb(pos_lin * strip_mask[:, left:right, None])
         if flip_horizontal:
             srgb = srgb[:, ::-1, :]
 
         if fmt == "tiff16":
-            out_arr[y:y_end] = np.rint(srgb * 65535.0).astype(np.uint16)
+            out_arr[y - top:y_end - top] = np.rint(srgb * 65535.0).astype(np.uint16)
         else:
-            out_arr[y:y_end] = np.rint(srgb[:, :, ::-1] * 255.0).astype(np.uint8)
+            out_arr[y - top:y_end - top] = np.rint(srgb[:, :, ::-1] * 255.0).astype(np.uint8)
 
     del img
 
@@ -487,9 +637,9 @@ def grade_with_density_engine(
     if fmt == "tiff16":
         _write_preview_from_graded_tiff(dst, preview_path, max_width=2000)
     else:
-        scale = min(1.0, 2000.0 / float(full_w))
+        scale = min(1.0, 2000.0 / float(width))
         if scale < 1.0:
-            prev_bgr = cv.resize(out_arr, (2000, max(1, round(full_h * scale))), interpolation=cv.INTER_AREA)
+            prev_bgr = cv.resize(out_arr, (2000, max(1, round(height * scale))), interpolation=cv.INTER_AREA)
             cv.imwrite(str(preview_path), prev_bgr, [cv.IMWRITE_JPEG_QUALITY, 92])
         else:
             cv.imwrite(str(preview_path), out_arr, [cv.IMWRITE_JPEG_QUALITY, 92])

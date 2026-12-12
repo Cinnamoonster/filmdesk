@@ -24,10 +24,11 @@ from .color import (
     detect_darktable,
     estimate_dmin_from_file,
     export_xdr_pq_png,
-    generate_quick_negative_preview,
+    render_fast_adjusted_preview,
     grade_with_darktable_preset,
     open_in_darktable,
 )
+from .color.density_engine import clamp_adjustments
 from .color.xdr import _validate_luminance
 from .config import TOLERANCE_PRESETS, VisionThresholds, default_workspace_dir, lookup_profile
 from .session import (
@@ -44,6 +45,7 @@ from .session import (
     write_tile_configuration,
 )
 from .stitch import process_linear_stitch, stitch_tiff_folder, process_hdr_stitch
+from .stitch.linear import build_flat_field, load_flat_field
 from .vision import (
     CoverageMap,
     StillnessDetector,
@@ -100,6 +102,7 @@ class FilmDeskEngine:
         self.workspace: Path = (workspace or default_workspace_dir()).expanduser().resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
 
+        self._detect_flat_field()
         self.tolerance_preset = "comfort"
         self.thresholds = VisionThresholds()
         self.scan_mode: str = default_scan_mode if default_scan_mode in ("free", "grid") else "grid"
@@ -122,6 +125,8 @@ class FilmDeskEngine:
         self.darktable_preset: str = "auto_color"
         self.scanner_profile: str = "noritsu_hs1800"
         self.flip_horizontal: bool = False
+        self.exposure_ev = self.warmth = self.tint = 0.0
+        self.auto_crop = False
         self.locked_dmin_rgb: list[float] | None = None
         self.locked_dmin_source: str = ""
         self.auto_grade_darktable: bool = True
@@ -397,6 +402,8 @@ class FilmDeskEngine:
             "session_name": self.session_name,
             "where": str(self.out or self.workspace),
             "workspace": str(self.workspace),
+            "flat_field_active": bool(self.flat_field_path),
+            "flat_field_path": self.flat_field_path,
             "fps": round(self.fps, 1),
             "model": self.meta,
             "cal": self.calib,
@@ -414,6 +421,7 @@ class FilmDeskEngine:
             "darktable_preset": self.darktable_preset,
             "scanner_profile": self.scanner_profile,
             "flip_horizontal": self.flip_horizontal,
+            **self._grade_adjustments(),
             "locked_dmin_rgb": self.locked_dmin_rgb,
             "locked_dmin_source": self.locked_dmin_source,
             "auto_grade_darktable": self.auto_grade_darktable,
@@ -451,6 +459,8 @@ class FilmDeskEngine:
     def get_packet(self) -> dict[str, Any]:
         with self.lock:
             return dict(self.packet)
+
+    snapshot = get_packet
 
     def get_frame_jpg(self) -> tuple[int, bytes]:
         with self.lock:
@@ -548,7 +558,7 @@ class FilmDeskEngine:
                 )
                 self.last_graded_path = str(graded_tifs[0]) if graded_tifs else ""
                 graded_prevs = sorted(
-                    master.parent.glob("graded_*_preview.jpg"),
+                    (p for p in master.parent.glob("graded_*_preview.jpg") if p.name != "graded_live_preview.jpg"),
                     key=lambda p: p.stat().st_mtime,
                     reverse=True,
                 )
@@ -689,18 +699,17 @@ class FilmDeskEngine:
                     self._sync_pending_raws_blocking(folder, on_progress)
 
                 if kind == "hdr_stitch":
-                    try:
-                        result = process_hdr_stitch(
-                            folder,
-                            notify=on_progress,
-                            peak_nits=peak_nits,
-                            preset_id=self.darktable_preset,
-                            scanner_profile=self.scanner_profile,
-                            flip_horizontal=self.flip_horizontal,
-                            locked_dmin=self.locked_dmin_rgb,
-                        )
-                    except TypeError:
-                        result = process_hdr_stitch(folder, notify=on_progress, peak_nits=peak_nits)
+                    result = process_hdr_stitch(
+                        folder,
+                        notify=on_progress,
+                        peak_nits=peak_nits,
+                        preset_id=self.darktable_preset,
+                        scanner_profile=self.scanner_profile,
+                        flip_horizontal=self.flip_horizontal,
+                        locked_dmin=self.locked_dmin_rgb,
+                        flat_field_path=self.flat_field_path,
+                        **self._grade_adjustments(),
+                    )
                     self.last_hdr_mosaic = result['hdr_mosaic']
                     self.last_xdr_png = result['xdr_png']
                     self.last_xdr_avif = result['xdr_avif']
@@ -710,7 +719,7 @@ class FilmDeskEngine:
                         return
                     rel = out_file.relative_to(folder) if folder in out_file.parents else Path(out_file.name)
                 elif kind == "linear":
-                    out_file = process_linear_stitch(folder, notify=on_progress)
+                    out_file = process_linear_stitch(folder, notify=on_progress, flat_field_path=self.flat_field_path)
                     rel = out_file.relative_to(folder)
                     self.last_mosaic_path = str(out_file)
                 else:
@@ -733,6 +742,7 @@ class FilmDeskEngine:
                             scanner_profile=self.scanner_profile,
                             flip_horizontal=self.flip_horizontal,
                             locked_dmin=self.locked_dmin_rgb,
+                            **self._grade_adjustments(),
                         )
                         self.last_graded_path = grade_res["output"]
                         self.last_preview_path = grade_res["preview_path"]
@@ -745,7 +755,11 @@ class FilmDeskEngine:
                 if not graded_ok:
                     self.stitch_progress = f"已完成 {rel}，正在生成去橙罩正片预览…"
                     try:
-                        prev_info = generate_quick_negative_preview(out_file)
+                        prev_info = render_fast_adjusted_preview(
+                            out_file, preset_id=self.darktable_preset, scanner_profile=self.scanner_profile,
+                            flip_horizontal=self.flip_horizontal, locked_dmin=self.locked_dmin_rgb,
+                            **self._grade_adjustments(),
+                        )
                         self.last_preview_path = prev_info["preview_path"]
                         self.last_dmin_rgb = prev_info["dmin_rgb"]
                     except Exception:
@@ -811,6 +825,7 @@ class FilmDeskEngine:
                 scanner_profile=self.scanner_profile,
                 flip_horizontal=self.flip_horizontal,
                 locked_dmin=self.locked_dmin_rgb if negative else None,
+                **self._grade_adjustments(),
             )
             self.last_xdr_png, self.last_xdr_avif = result['xdr_png'], result['xdr_avif']
             return result
@@ -818,6 +833,76 @@ class FilmDeskEngine:
             self.joining = False
             self.joining_folder = None
             self.publish()
+
+    def _grade_adjustments(self) -> dict[str, Any]:
+        return {
+            "exposure_ev": self.exposure_ev, "warmth": self.warmth, "tint": self.tint,
+            "auto_crop": self.auto_crop,
+        }
+
+    def preview_adjust(
+        self, exposure_ev: float | None = None, warmth: float | None = None,
+        tint: float | None = None, *, auto_crop: bool | None = None, require_mosaic: bool = True,
+    ) -> dict[str, Any]:
+        """Commit controls only after the preview for this session has been published."""
+        with self.operation_lock:
+            if self.joining or self.packet.get("busy"):
+                raise RuntimeError("当前正在拍摄、拼接或导出，请稍等。")
+            target = self.last_hdr_mosaic or self.last_mosaic_path
+            if not target and require_mosaic:
+                raise ValueError("请先完成线性拼接。")
+            controls = clamp_adjustments(
+                self.exposure_ev if exposure_ev is None else exposure_ev,
+                self.warmth if warmth is None else warmth,
+                self.tint if tint is None else tint,
+            )
+            crop = self.auto_crop if auto_crop is None else auto_crop
+            if target:
+                result = render_fast_adjusted_preview(
+                    target, preset_id=self.darktable_preset, scanner_profile=self.scanner_profile,
+                    flip_horizontal=self.flip_horizontal, locked_dmin=self.locked_dmin_rgb,
+                    auto_crop=crop, **controls,
+                )
+                self.last_preview_path = result["preview_path"]
+                self.last_dmin_rgb = result["dmin_rgb"]
+            self.exposure_ev = controls["exposure_ev"]
+            self.warmth = controls["warmth"]
+            self.tint = controls["tint"]
+            self.auto_crop = crop
+            self.publish()
+            return {"ok": True, "preview_path": self.last_preview_path, **self._grade_adjustments()}
+
+    def _detect_flat_field(self) -> None:
+        path = self.workspace / "flat_field.npy"
+        self.flat_field_path = str(path) if load_flat_field(path) is not None else ""
+
+    def build_flat_field(self, source_path: str | None = None) -> dict[str, Any]:
+        with self.operation_lock:
+            if self.joining or self.auto or self.pending or self.packet.get("busy"):
+                raise RuntimeError("请先暂停拍摄并等待拼接完成。")
+            if source_path:
+                source = Path(source_path).expanduser().resolve()
+            else:
+                checks = self.out.glob("check_*.CR2") if self.out else ()
+                source = max((p for p in checks if p.is_file() and not p.is_symlink()),
+                             key=lambda p: p.stat().st_mtime_ns, default=None)
+            if source is None or not source.is_file():
+                raise ValueError("找不到平场原片，请先移除底片并对空白灯板拍一张校准 RAW。")
+            dst = self.workspace / "flat_field.npy"
+            build_flat_field(source, dst)
+            self.flat_field_path = str(dst)
+            self.publish()
+            return {"ok": True, "flat_field_active": True, "flat_field_path": str(dst)}
+
+    def clear_flat_field(self) -> dict[str, Any]:
+        with self.operation_lock:
+            if self.joining:
+                raise RuntimeError("拼接期间无法清除平场。")
+            if self.flat_field_path:
+                (self.workspace / "flat_field.npy").unlink(missing_ok=True)
+            self.flat_field_path = ""
+            self.publish()
+            return {"ok": True, "flat_field_active": False, "flat_field_path": ""}
 
     def set_scanner_profile(self, profile_id: str) -> dict[str, Any]:
         if profile_id not in SCANNER_PROFILES:
@@ -926,6 +1011,7 @@ class FilmDeskEngine:
                 scanner_profile=prof,
                 flip_horizontal=flip,
                 locked_dmin=self.locked_dmin_rgb,
+                **self._grade_adjustments(),
             )
             self.last_graded_path = res["output"]
             self.last_preview_path = res["preview_path"]
@@ -960,6 +1046,7 @@ class FilmDeskEngine:
             new_ws = Path(cmd["path"]).expanduser().resolve()
             new_ws.mkdir(parents=True, exist_ok=True)
             self.workspace = new_ws
+            self._detect_flat_field()
             self.note = f"已切换工作目录至 {self.workspace}"
             return
         if action == "set_thresholds":

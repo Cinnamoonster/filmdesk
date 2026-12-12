@@ -4,6 +4,8 @@ import type {
   EngineConnection,
   EnginePacket,
   FilmStockPreset,
+  GradeAdjustments,
+  LivePreview,
   ProbeReport,
   ScannerProfile,
   SessionSummary,
@@ -233,6 +235,35 @@ export class FilmDeskClient {
 
   async setFlipHorizontal(enabled: boolean): Promise<{ ok: boolean; flip_horizontal: boolean }> {
     return this.request("/api/color/flip-horizontal", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  async buildFlatField(sourcePath?: string): Promise<{ flat_field_path: string }> {
+    return this.request("/api/calibration/flat-field", {
+      method: "POST",
+      body: JSON.stringify({ source_path: sourcePath }),
+    });
+  }
+
+  async clearFlatField(): Promise<void> {
+    await this.request("/api/calibration/flat-field/clear", { method: "POST" });
+  }
+
+  async previewAdjust(values: GradeAdjustments): Promise<LivePreview> {
+    return this.request("/api/color/preview-adjust", {
+      method: "POST",
+      body: JSON.stringify(values),
+    });
+  }
+
+  async resetAdjust(): Promise<LivePreview> {
+    return this.request("/api/color/reset-adjust", { method: "POST" });
+  }
+
+  async setAutoCrop(enabled: boolean): Promise<LivePreview> {
+    return this.request("/api/color/auto-crop", {
       method: "POST",
       body: JSON.stringify({ enabled }),
     });

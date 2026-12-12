@@ -14,7 +14,7 @@ import tifffile as tif
 from ..color.xdr import _validate_luminance, export_xdr_pq_png
 from ..config import SUPPORTED_RAW_EXTS
 from ..session import make_stamp, write_tile_configuration
-from .linear import decode_linear_frame
+from .linear import decode_linear_frame, load_flat_field
 from .mosaic import stitch_tiff_folder
 
 
@@ -70,6 +70,11 @@ def process_hdr_stitch(
     scanner_profile: str = "noritsu_hs1800",
     flip_horizontal: bool = False,
     locked_dmin: list[float] | tuple[float, float, float] | None = None,
+    flat_field_path: str | Path | None = None,
+    exposure_ev: float = 0.0,
+    warmth: float = 0.0,
+    tint: float = 0.0,
+    auto_crop: bool = False,
 ) -> dict[str, str]:
     """Decode every bracket, fuse native float32 tiles, stitch, and render HDR PNG."""
     _validate_luminance(float(peak_nits))
@@ -110,12 +115,13 @@ def process_hdr_stitch(
 
     out = src / f'hdr-{make_stamp()}'
     out.mkdir()
+    flat = load_flat_field(flat_field_path)
     size = None
     for idx, group in enumerate(groups, 1):
         frames = []
         for n, (path, sec) in enumerate(group, 1):
             notify(f'HDR 格 {idx}/{len(groups)} · 线性解码 {n}/{len(group)}：{path.name}')
-            pic = decode_linear_frame(path, expected_size=size)
+            pic = decode_linear_frame(path, expected_size=size, flat_field=flat)
             if size is None:
                 h, w = pic.shape[:2]
                 size = (w, h)
@@ -135,17 +141,15 @@ def process_hdr_stitch(
     hdr_mosaic = out / 'mosaic_hdr_linear.tif'
     mosaic.rename(hdr_mosaic)
     notify('32-bit HDR 拼接完成，正在输出 Rec.2020 PQ…')
-    try:
-        exported = export_xdr_pq_png(
-            hdr_mosaic,
-            peak_nits=peak_nits,
-            preset_id=preset_id,
-            scanner_profile=scanner_profile,
-            flip_horizontal=flip_horizontal,
-            locked_dmin=locked_dmin,
-        )
-    except TypeError:
-        exported = export_xdr_pq_png(hdr_mosaic, peak_nits=peak_nits)
+    exported = export_xdr_pq_png(
+        hdr_mosaic,
+        peak_nits=peak_nits,
+        preset_id=preset_id,
+        scanner_profile=scanner_profile,
+        flip_horizontal=flip_horizontal,
+        locked_dmin=locked_dmin,
+        exposure_ev=exposure_ev, warmth=warmth, tint=tint, auto_crop=auto_crop,
+    )
     if exported.get('avif_error'):
         notify(f"PNG 已完成；可选 AVIF 失败：{exported['avif_error']}")
     return {'hdr_mosaic': str(hdr_mosaic), 'xdr_png': exported['xdr_png'], 'xdr_avif': exported['xdr_avif']}

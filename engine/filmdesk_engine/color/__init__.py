@@ -13,7 +13,9 @@ from .darktable import (
 )
 from .density_engine import (
     SCANNER_PROFILES,
+    compute_auto_crop_box,
     estimate_dmin_from_file,
+    render_fast_adjusted_preview,
     grade_with_density_engine,
     list_scanner_profiles,
 )
@@ -24,7 +26,9 @@ __all__ = [
     "SCANNER_PROFILES",
     "build_negadoctor_xmp",
     "detect_darktable",
+    "compute_auto_crop_box",
     "estimate_dmin_from_file",
+    "render_fast_adjusted_preview",
     "estimate_negadoctor_params",
     "export_with_darktable_cli",
     "export_xdr_avif",

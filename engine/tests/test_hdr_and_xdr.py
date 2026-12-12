@@ -340,11 +340,14 @@ def test_hdr_process_decodes_all_brackets_and_single_tile(tmp_path, monkeypatch)
     (tmp_path / 'shots.json').write_text(json.dumps(records))
     (tmp_path / 'plan.json').write_text(json.dumps({'mm': 18, 'scan_mode': 'free'}))
     calls = []
-    def decode(path, expected_size=None):
+    master = tmp_path / 'flat_field.npy'
+    np.save(master, np.ones((16, 16, 3), np.float32))
+    def decode(path, expected_size=None, flat_field=None):
+        assert flat_field is not None and flat_field.shape == (16, 16, 3)
         calls.append(path.name)
         return decoded[path.name]
     monkeypatch.setattr(hdr, 'decode_linear_frame', decode)
-    result = hdr.process_hdr_stitch(tmp_path, notify=lambda _: None)
+    result = hdr.process_hdr_stitch(tmp_path, notify=lambda _: None, flat_field_path=master)
     assert set(calls) == set(decoded) and len(calls) == 4
     assert tif.imread(result['hdr_mosaic']).dtype == np.float32
     assert Path(result['xdr_png']).is_file()
@@ -376,7 +379,7 @@ def test_hdr_background_state_and_blocked_session_mutations(tmp_path, monkeypatc
     import filmdesk_engine.runtime as runtime
     engine = FilmDeskEngine(workspace=tmp_path)
     started, release = threading.Event(), threading.Event()
-    def process(folder, notify, peak_nits):
+    def process(folder, notify, peak_nits, **options):
         assert peak_nits == 1600
         started.set()
         assert release.wait(5)
