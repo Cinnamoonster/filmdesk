@@ -24,6 +24,7 @@ _SRGB_TO_2020 = np.array([
     [0.0690973, 0.9195404, 0.0113623],
     [0.0163914, 0.0880133, 0.8955953],
 ], dtype=np.float32)
+_2020_TO_SRGB = np.linalg.inv(_SRGB_TO_2020).astype(np.float32)
 _LUMA_709 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
 _LUMA_2020 = np.array([0.2627, 0.6780, 0.0593], dtype=np.float32)
 _GAMMA_FILM = 1.55
@@ -247,6 +248,7 @@ def export_xdr_pq_png(
         valid = non_empty
 
     dmin = np.ones(3, dtype=np.float32)
+    dmin_tiff = np.ones(3, dtype=np.float32)
     d_floor = np.zeros(3, dtype=np.float32)
     ch_gamma = np.full(3, _GAMMA_FILM, dtype=np.float32)
     anchor = 1.0
@@ -258,15 +260,18 @@ def export_xdr_pq_png(
     is_bw_preset = bool(preset_cfg and int(preset_cfg.get("film_stock", 1)) == 0)
     wb_hi_bias = np.array(preset_cfg.get("wb_high_bias", (1.0, 1.0, 1.0)), dtype=np.float32) if preset_cfg else np.ones(3, dtype=np.float32)
     wb_lo_bias = np.array(preset_cfg.get("wb_low_bias", (1.0, 1.0, 1.0)), dtype=np.float32) if preset_cfg else np.ones(3, dtype=np.float32)
-    gamma_scale = float(preset_cfg.get("gamma", 3.58)) / 3.58 if preset_cfg else 1.0
-    sat_mult = float(preset_cfg.get("sat_mult", 1.42)) if preset_cfg else 1.42
+    gamma_scale = float(preset_cfg.get("gamma", 3.34)) / 3.34 if preset_cfg else 1.0
+    sat_mult = float(preset_cfg.get("sat_mult", 1.22)) if preset_cfg else 1.22
     toe_pedestal = 0.0
 
     if negative:
         if not valid.any():
             raise ValueError("没有可用于估计片基的有效画幅（全黑或灯板触顶）。")
-        # 1. Dmin from full unclipped film area (captures clear orange film rebate & deep shadows)
-        dmin = np.percentile(sample[valid], 98.5, axis=0).astype(np.float32)
+        # 1. Perform C-41 Dmin & optical-density inversion directly in Linear Rec.2020 working space
+        #    (matching Darktable 5.x colorin + negadoctor and eliminating green->blue yellow casts).
+        dmin_tiff = np.maximum(np.percentile(sample[valid], 98.5, axis=0).astype(np.float32), 1e-5)
+        sample_2020_in = np.maximum(sample @ _SRGB_TO_2020.T, 0.0)
+        dmin = np.percentile(sample_2020_in[valid], 98.5, axis=0).astype(np.float32)
         dmin = np.maximum(dmin, 1e-5)
 
         # 2. Restrict tone & color-slope anchoring to central 15%..85% photo core so opaque
@@ -280,37 +285,44 @@ def export_xdr_pq_png(
         if int(core_mask.sum()) < 64:
             core_mask = valid
 
-        core_px = sample[core_mask]
-        core_p005 = np.percentile(core_px, 0.5, axis=0).astype(np.float32)
+        core_px_raw = sample[core_mask]
+        core_p005 = np.percentile(core_px_raw, 0.5, axis=0).astype(np.float32)
         holder_keep_sub = _detect_holder_border_mask(sample, non_empty, core_p005)
 
+        core_px = sample_2020_in[core_mask]
         core_density = np.maximum(0.0, -np.log10(np.clip(core_px / dmin[None, :], 1e-5, 2.0)))
-        d_lo = np.percentile(core_density, 1.5, axis=0).astype(np.float32)
-        d_hi = np.percentile(core_density, 98.5, axis=0).astype(np.float32)
-        spans = np.maximum(d_hi - d_lo, 0.12)
-        mean_span = float(np.mean(spans))
-        # Equalize C-41 per-channel dye gamma slopes (clamped gently to preserve genuine scene tints)
-        slope_norm = np.clip(mean_span / spans, 0.68, 1.48).astype(np.float32)
-        # Subtract base-fog density offset so deep shadows sit near d=0
-        d_floor = np.where(d_lo > 0.02, d_lo * 0.86, 0.0).astype(np.float32)
+        luma_d = core_density @ _LUMA_2020
+        hi_lo, hi_hi = np.percentile(luma_d, [86.0, 99.0])
+        hi_band = core_density[(luma_d >= hi_lo) & (luma_d <= hi_hi)]
+        if len(hi_band) >= 32:
+            spread = hi_band.max(axis=1) - hi_band.min(axis=1)
+            d_hi = np.maximum(np.median(hi_band[spread <= np.median(spread)], axis=0).astype(np.float32), 0.12)
+        else:
+            d_hi = np.maximum(np.percentile(core_density, 96.0, axis=0).astype(np.float32), 0.12)
+
+        d_lo = np.percentile(core_density, 2.5, axis=0).astype(np.float32)
+        d_floor = np.where(d_lo > 0.02, d_lo * 0.82, 0.0).astype(np.float32)
+        spans = np.maximum(d_hi - d_floor, 0.12)
+        raw_slope = float(np.mean(spans)) / spans
+        raw_slope /= float(np.mean(raw_slope))
+        # Equalize C-41 dye slopes (88% neutralization preserves genuine cool overcast daylight like Noritsu HS-1800)
+        slope_norm = np.clip(1.0 + 0.88 * (raw_slope - 1.0), 0.68, 1.48).astype(np.float32)
         base_g = _GAMMA_FILM * gamma_scale
         ch_gamma = (base_g * slope_norm).astype(np.float32)
 
         adj_core_d = np.maximum(0.0, core_density - d_floor[None, :])
-        # Subtract the 10^0 == 1.0 pedestal so shadow density 0 maps to true darkroom black (~0.3 nits)
-        # instead of floating at ~13 nits milky grey!
         sample_scene = np.maximum(0.0, np.power(10.0, adj_core_d * ch_gamma[None, :]) - 1.0).astype(np.float32)
-        raw_anchor = max(float(np.percentile((sample_scene @ _SRGB_TO_2020.T) @ _LUMA_2020, 92)), 1e-6)
-        toe_pedestal = 0.0015 * raw_anchor
+        raw_anchor = max(float(np.percentile(sample_scene @ _LUMA_2020, 92)), 1e-6)
+        toe_pedestal = 0.0018 * raw_anchor
         sample_scene = sample_scene + toe_pedestal
         if is_bw_preset:
-            mono = sample_scene @ _LUMA_709
+            mono = sample_scene @ _LUMA_2020
             sample_scene = np.repeat(mono[:, None], 3, axis=1)
         else:
-            sample_scene = restore_c41_chroma_linear(sample_scene, sat_mult=sat_mult, ref_white=raw_anchor)
-        sample_2020 = sample_scene @ _SRGB_TO_2020.T
+            s709 = np.maximum(sample_scene @ _2020_TO_SRGB.T, 0.0)
+            sample_scene = np.maximum(restore_c41_chroma_linear(s709, sat_mult=sat_mult, ref_white=raw_anchor) @ _SRGB_TO_2020.T, 0.0)
         # Anchor 92nd-percentile core photo highlight to paper_white_nits (203 nits)
-        anchor = max(float(np.percentile(sample_2020 @ _LUMA_2020, 92)), 1e-8)
+        anchor = max(float(np.percentile(sample_scene @ _LUMA_2020, 92)), 1e-8)
 
     full_h, full_w = img.shape[:2]
     encoded = np.empty(img.shape, dtype=np.uint16)
@@ -322,22 +334,23 @@ def export_xdr_pq_png(
             raise ValueError("线性 TIFF 含负值、NaN 或无穷值。")
         content = linear.max(axis=-1) > 1e-5
         if negative:
-            dens = np.maximum(0.0, -np.log10(np.clip(linear / dmin[None, None, :], 1e-5, 2.0)))
+            lin_2020 = np.maximum(linear @ _SRGB_TO_2020.T, 0.0)
+            dens = np.maximum(0.0, -np.log10(np.clip(lin_2020 / dmin[None, None, :], 1e-5, 2.0)))
             adj_d = np.maximum(0.0, dens - d_floor[None, None, :])
-            scene = (np.maximum(0.0, np.power(10.0, adj_d * ch_gamma[None, None, :]) - 1.0) + toe_pedestal).astype(np.float32)
+            scene_2020 = (np.maximum(0.0, np.power(10.0, adj_d * ch_gamma[None, None, :]) - 1.0) + toe_pedestal).astype(np.float32)
             if is_bw_preset:
-                mono = scene @ _LUMA_709
-                scene = np.repeat(mono[..., None], 3, axis=-1)
+                mono = scene_2020 @ _LUMA_2020
+                scene_2020 = np.repeat(mono[..., None], 3, axis=-1)
             else:
                 if preset_cfg is not None:
-                    # Smoothly blend film-stock shadow tint into highlight tint across relative brightness
-                    rel_y = np.clip((scene @ _LUMA_709) / anchor, 0.0, 1.0)[..., None]
+                    rel_y = np.clip((scene_2020 @ _LUMA_2020) / anchor, 0.0, 1.0)[..., None]
                     tint = wb_lo_bias[None, None, :] * (1.0 - rel_y) + wb_hi_bias[None, None, :] * rel_y
-                    scene = scene * tint
-                scene = restore_c41_chroma_linear(scene, sat_mult=sat_mult, ref_white=anchor)
+                    scene_2020 = scene_2020 * tint
+                s709 = np.maximum(scene_2020 @ _2020_TO_SRGB.T, 0.0)
+                scene_2020 = np.maximum(restore_c41_chroma_linear(s709, sat_mult=sat_mult, ref_white=anchor) @ _SRGB_TO_2020.T, 0.0)
+            rgb_nits = np.maximum(0.0, scene_2020 * (paper_white_nits / anchor))
         else:
-            scene = linear
-        rgb_nits = np.maximum(0.0, (scene @ _SRGB_TO_2020.T) * (paper_white_nits / anchor))
+            rgb_nits = np.maximum(0.0, (linear @ _SRGB_TO_2020.T) * (paper_white_nits / anchor))
         if holder_keep_sub is not None:
             # Upsample soft holder mask for this strip so opaque film-holder frame stays clean darkroom black
             sy0 = max(0, int(np.floor(y / stride)))
@@ -373,7 +386,7 @@ def export_xdr_pq_png(
         os.replace(tagged, target)
     result = {'xdr_png': str(target), 'xdr_avif': '', 'peak_nits': peak_nits,
               'paper_white_nits': paper_white_nits, 'max_content_nits': max_nits,
-              'dmin_rgb': dmin.tolist() if negative else None,
+              'dmin_rgb': dmin_tiff.tolist() if negative else None,
               'color_assumption': 'unprofiled linear sRGB working render -> Rec.2020'}
     try:
         avif = export_xdr_avif(target)

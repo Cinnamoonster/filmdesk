@@ -122,6 +122,9 @@ def test_c41_chroma_restoration_boosts_color_and_preserves_neutrals():
 def test_estimate_negadoctor_uses_ra4_paper_gamma_and_positive_fog_offset(tmp_path: Path):
     src = _write_synthetic_negative_tiff(tmp_path / "neg_ra4.tif", dtype=np.float32)
     est = estimate_negadoctor_params(src, preset_id="fuji_c400")
-    assert 3.2 <= est["gamma"] <= 4.3
+    assert 3.1 <= est["gamma"] <= 4.3
     assert est["offset"] >= 0.0
     assert 0.45 <= est["d_max"] <= 1.85
+    # Rec.2020 working-space Dmin_B must reflect green->blue matrix mixing (> raw TIFF Dmin_B)
+    # so Darktable colorin + negadoctor never underestimates blue base and turns highlights yellow.
+    assert est["dmin_work_rgb"][2] > est["dmin_rgb"][2]

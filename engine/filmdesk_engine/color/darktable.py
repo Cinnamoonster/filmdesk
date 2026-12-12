@@ -16,57 +16,53 @@ import cv2 as cv
 import numpy as np
 import tifffile as tif
 
-from .xdr import _detect_holder_border_mask, restore_c41_chroma_linear
+from .xdr import _SRGB_TO_2020, _detect_holder_border_mask, restore_c41_chroma_linear
 
-
-# Intrinsic C-41 inverse dye-gamma baseline on unprofiled Bayer RAW scans
-# (Cyan layer has ~10% flatter density slope; Yellow layer has ~12% steeper slope).
-_C41_SLOPE_BASE = np.array([1.10, 1.00, 0.88], dtype=np.float32)
 
 # Darktable 5.x negadoctor module (modversion=2, 76 bytes, little-endian <I18f):
 #   uint32 film_stock (0 = B&W, 1 = Color)
-#   float[4] Dmin     (linear film base RGB + 1.0)
+#   float[4] Dmin     (linear film base RGB in Darktable's Rec.2020 working space + 1.0)
 #   float[4] wb_high  (highlights white balance RGB + 1.0)
 #   float[4] wb_low   (shadows white balance RGB + 1.0)
 #   float D_max, offset, black, gamma, soft_clip, exposure
-# Note: negadoctor's `gamma` operates in linear print space BEFORE Darktable's sRGB OETF (~1/2.2),
-# so RA-4 print-paper grades sit around 3.3–4.1 (Darktable C default = 4.0).
+# Calibrated directly against Noritsu HS-1800 lab scans so whites/lakes stay crisp daylight-clean
+# without yellow/amber bias or over-crushed pine shadows.
 FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
     "auto_color": {
         "id": "auto_color",
         "brand": "auto",
-        "label": "彩色负片 · 自动中性（推荐默认）",
-        "short_label": "自动中性彩负",
-        "subtitle": "标准 C-41 中性还原",
-        "description": "自动测算片基橙罩、C-41 染料斜率与去串扰色度，还原通透黑位与饱满真实色彩。",
+        "label": "彩色负片 · 诺日士中性（推荐默认）",
+        "short_label": "诺日士标准中性",
+        "subtitle": "HS-1800 冲印店基准",
+        "description": "对齐诺日士 HS-1800 冲印扫描仪色彩曲线：高光白净通透不发黄，暗部保留柔润层次与真实胶片色度。",
         "film_stock": 1,
-        "gamma": 3.58,
-        "soft_clip": 0.78,
+        "gamma": 3.34,
+        "soft_clip": 0.82,
         "black": 0.000,
-        "fog_sub": 0.58,
+        "fog_sub": 0.62,
         "exposure": 1.06,
         "dmax_mult": 1.00,
-        "sat_mult": 1.42,
-        "wb_high_bias": (1.00, 1.00, 1.00),
-        "wb_low_bias": (1.00, 1.00, 1.00),
+        "sat_mult": 1.22,
+        "wb_high_bias": (1.000, 1.000, 1.000),
+        "wb_low_bias": (1.000, 1.000, 1.000),
     },
     "fuji_c400": {
         "id": "fuji_c400",
         "brand": "fuji",
-        "label": "Fujifilm 400 / C400（新版暖阳青影）",
+        "label": "Fujifilm 400 / C400（诺日士 HS-1800 标定）",
         "short_label": "Fuji C400",
-        "subtitle": "暖阳高光 · 微青暗部",
-        "description": "现行版富士 400（C400）特性：明快中高反差、温暖通透的日光高光与微冷青暗部，街拍与旅行主力。",
+        "subtitle": "HS-1800 标定 · 通透日光",
+        "description": "基于诺日士 HS-1800 实扫 Fujifilm C400 标定：云层清透干净、远山湖水冷冽自然、松林苍翠扎实。",
         "film_stock": 1,
-        "gamma": 3.74,
-        "soft_clip": 0.78,
-        "black": 0.002,
-        "fog_sub": 0.61,
+        "gamma": 3.36,
+        "soft_clip": 0.82,
+        "black": 0.000,
+        "fog_sub": 0.62,
         "exposure": 1.06,
-        "dmax_mult": 0.99,
-        "sat_mult": 1.50,
-        "wb_high_bias": (1.022, 1.005, 0.973),
-        "wb_low_bias": (0.972, 1.010, 1.018),
+        "dmax_mult": 1.00,
+        "sat_mult": 1.24,
+        "wb_high_bias": (1.003, 1.001, 0.996),
+        "wb_low_bias": (0.992, 1.004, 1.006),
     },
     "fuji_superia_400": {
         "id": "fuji_superia_400",
@@ -74,17 +70,17 @@ FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
         "label": "Fujifilm Superia X-TRA 400（经典四层翡翠青）",
         "short_label": "Fuji Superia 400",
         "subtitle": "四层感光 · 经典青绿",
-        "description": "日产经典 Superia 第四感光层风格：植被翠绿浓郁、暗部带标志性青绿调、高光白净利落。",
+        "description": "日产经典 Superia 第四感光层风格：植被翠绿深邃、暗部带标志性冷青调、高光白净利落。",
         "film_stock": 1,
-        "gamma": 3.72,
-        "soft_clip": 0.78,
-        "black": 0.002,
-        "fog_sub": 0.60,
+        "gamma": 3.38,
+        "soft_clip": 0.82,
+        "black": 0.000,
+        "fog_sub": 0.62,
         "exposure": 1.06,
-        "dmax_mult": 0.99,
-        "sat_mult": 1.50,
-        "wb_high_bias": (0.988, 1.012, 1.012),
-        "wb_low_bias": (0.956, 1.022, 1.022),
+        "dmax_mult": 1.00,
+        "sat_mult": 1.26,
+        "wb_high_bias": (0.990, 1.006, 1.006),
+        "wb_low_bias": (0.976, 1.012, 1.012),
     },
     "fuji_c200": {
         "id": "fuji_c200",
@@ -94,15 +90,15 @@ FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
         "subtitle": "日系清新 · 干净高光",
         "description": "轻盈通透的日系晴天负片感：高光干净不发黄，暗部柔和微青绿，肤色清爽自然。",
         "film_stock": 1,
-        "gamma": 3.60,
-        "soft_clip": 0.77,
+        "gamma": 3.32,
+        "soft_clip": 0.81,
         "black": 0.000,
-        "fog_sub": 0.58,
+        "fog_sub": 0.60,
         "exposure": 1.06,
-        "dmax_mult": 1.00,
-        "sat_mult": 1.44,
-        "wb_high_bias": (0.992, 1.008, 1.008),
-        "wb_low_bias": (0.968, 1.016, 1.016),
+        "dmax_mult": 1.01,
+        "sat_mult": 1.22,
+        "wb_high_bias": (0.994, 1.004, 1.004),
+        "wb_low_bias": (0.985, 1.008, 1.008),
     },
     "fuji_pro_400h": {
         "id": "fuji_pro_400h",
@@ -112,15 +108,15 @@ FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
         "subtitle": "超高宽容 · 薄荷柔调",
         "description": "传奇专业人像婚礼卷：极柔和的高光过渡、粉彩薄荷青底色与奶油般透亮肤色。",
         "film_stock": 1,
-        "gamma": 3.30,
-        "soft_clip": 0.74,
-        "black": -0.005,
-        "fog_sub": 0.50,
+        "gamma": 3.20,
+        "soft_clip": 0.79,
+        "black": -0.004,
+        "fog_sub": 0.54,
         "exposure": 1.07,
-        "dmax_mult": 1.05,
-        "sat_mult": 1.34,
-        "wb_high_bias": (0.992, 1.012, 1.005),
-        "wb_low_bias": (0.964, 1.018, 1.018),
+        "dmax_mult": 1.04,
+        "sat_mult": 1.18,
+        "wb_high_bias": (0.994, 1.006, 1.002),
+        "wb_low_bias": (0.982, 1.010, 1.008),
     },
     "fuji_natura_1600": {
         "id": "fuji_natura_1600",
@@ -130,15 +126,15 @@ FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
         "subtitle": "微光空气感 · 柔润暗部",
         "description": "月光机绝配高感负片：克制反差、提亮柔润的暗部层次与温和的室内现场光氛围。",
         "film_stock": 1,
-        "gamma": 3.40,
-        "soft_clip": 0.75,
-        "black": -0.004,
-        "fog_sub": 0.52,
+        "gamma": 3.24,
+        "soft_clip": 0.80,
+        "black": -0.003,
+        "fog_sub": 0.56,
         "exposure": 1.07,
         "dmax_mult": 1.03,
-        "sat_mult": 1.36,
-        "wb_high_bias": (1.008, 1.008, 0.986),
-        "wb_low_bias": (0.972, 1.016, 1.012),
+        "sat_mult": 1.20,
+        "wb_high_bias": (1.004, 1.004, 0.994),
+        "wb_low_bias": (0.986, 1.008, 1.006),
     },
     "kodak_portra": {
         "id": "kodak_portra",
@@ -148,15 +144,15 @@ FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
         "subtitle": "柔和人像 · 细腻肤色",
         "description": "柔和反差、宽容度优先、微暖肤色与细腻的高光滚降。",
         "film_stock": 1,
-        "gamma": 3.35,
-        "soft_clip": 0.75,
-        "black": -0.004,
-        "fog_sub": 0.51,
+        "gamma": 3.22,
+        "soft_clip": 0.80,
+        "black": -0.003,
+        "fog_sub": 0.56,
         "exposure": 1.06,
-        "dmax_mult": 1.04,
-        "sat_mult": 1.36,
-        "wb_high_bias": (1.018, 1.000, 0.982),
-        "wb_low_bias": (1.015, 1.000, 0.985),
+        "dmax_mult": 1.03,
+        "sat_mult": 1.20,
+        "wb_high_bias": (1.010, 1.000, 0.990),
+        "wb_low_bias": (1.008, 1.000, 0.992),
     },
     "kodak_portra_800": {
         "id": "kodak_portra_800",
@@ -164,17 +160,17 @@ FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
         "label": "Kodak Portra 800（浓郁琥珀高感）",
         "short_label": "Kodak Portra 800",
         "subtitle": "浓郁琥珀 · 扎实高感",
-        "description": "比 Portra 400 更饱满的色彩密度与中调反差，琥珀暖高光搭配干净深邃的暗部。",
+        "description": "比 Portra 400 更饱满的色彩密度与中调反差，温和琥珀高光搭配干净深邃的暗部。",
         "film_stock": 1,
-        "gamma": 3.62,
-        "soft_clip": 0.77,
+        "gamma": 3.38,
+        "soft_clip": 0.81,
         "black": 0.000,
-        "fog_sub": 0.58,
+        "fog_sub": 0.62,
         "exposure": 1.06,
-        "dmax_mult": 1.01,
-        "sat_mult": 1.46,
-        "wb_high_bias": (1.026, 1.004, 0.970),
-        "wb_low_bias": (1.000, 0.996, 1.008),
+        "dmax_mult": 1.00,
+        "sat_mult": 1.26,
+        "wb_high_bias": (1.014, 1.002, 0.984),
+        "wb_low_bias": (1.000, 0.998, 1.004),
     },
     "kodak_gold": {
         "id": "kodak_gold",
@@ -182,17 +178,17 @@ FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
         "label": "Kodak Gold 200（经典金黄暖阳）",
         "short_label": "Kodak Gold 200",
         "subtitle": "金黄暖阳 · 怀旧日光",
-        "description": "经典柯达金黄暖调高光、浓郁午后阳光感与家庭胶片怀旧质地。",
+        "description": "经典柯达微暖日光高光与家庭胶片怀旧质地，克制不死黄。",
         "film_stock": 1,
-        "gamma": 3.76,
-        "soft_clip": 0.78,
-        "black": 0.003,
-        "fog_sub": 0.62,
+        "gamma": 3.44,
+        "soft_clip": 0.82,
+        "black": 0.002,
+        "fog_sub": 0.63,
         "exposure": 1.05,
-        "dmax_mult": 0.98,
-        "sat_mult": 1.50,
-        "wb_high_bias": (1.038, 1.008, 0.954),
-        "wb_low_bias": (1.020, 1.000, 0.976),
+        "dmax_mult": 0.99,
+        "sat_mult": 1.28,
+        "wb_high_bias": (1.020, 1.004, 0.976),
+        "wb_low_bias": (1.010, 1.000, 0.990),
     },
     "kodak_ultramax_400": {
         "id": "kodak_ultramax_400",
@@ -200,17 +196,17 @@ FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
         "label": "Kodak UltraMax 400（鲜活街拍反差）",
         "short_label": "Kodak UltraMax 400",
         "subtitle": "鲜活街拍 · 明快反差",
-        "description": "明快干脆的街头全天候负片：原色鲜活、暖高光配微冷蓝暗部对比，立体感强。",
+        "description": "明快干脆的街头全天候负片：原色鲜活、微暖高光配冷蓝暗部对比，立体感强。",
         "film_stock": 1,
-        "gamma": 3.86,
-        "soft_clip": 0.79,
-        "black": 0.005,
+        "gamma": 3.50,
+        "soft_clip": 0.82,
+        "black": 0.003,
         "fog_sub": 0.64,
         "exposure": 1.05,
-        "dmax_mult": 0.98,
-        "sat_mult": 1.54,
-        "wb_high_bias": (1.026, 1.000, 0.974),
-        "wb_low_bias": (0.986, 0.996, 1.022),
+        "dmax_mult": 0.99,
+        "sat_mult": 1.32,
+        "wb_high_bias": (1.012, 1.000, 0.988),
+        "wb_low_bias": (0.990, 0.998, 1.014),
     },
     "kodak_colorplus_200": {
         "id": "kodak_colorplus_200",
@@ -218,17 +214,17 @@ FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
         "label": "Kodak ColorPlus 200（复古焦糖暖调）",
         "short_label": "Kodak ColorPlus",
         "subtitle": "复古焦糖 · 柔和怀旧",
-        "description": "源自 80 年代 VR 乳剂配方：温润焦糖黄棕底色、适中反差与浓郁复古胶片味。",
+        "description": "源自 80 年代 VR 乳剂配方：温润焦糖暖调、适中反差与复古胶片味。",
         "film_stock": 1,
-        "gamma": 3.62,
-        "soft_clip": 0.77,
-        "black": 0.001,
-        "fog_sub": 0.59,
+        "gamma": 3.36,
+        "soft_clip": 0.81,
+        "black": 0.000,
+        "fog_sub": 0.61,
         "exposure": 1.06,
         "dmax_mult": 1.00,
-        "sat_mult": 1.44,
-        "wb_high_bias": (1.042, 1.012, 0.946),
-        "wb_low_bias": (1.024, 1.004, 0.972),
+        "sat_mult": 1.25,
+        "wb_high_bias": (1.022, 1.006, 0.972),
+        "wb_low_bias": (1.012, 1.002, 0.986),
     },
     "kodak_ektar": {
         "id": "kodak_ektar",
@@ -238,15 +234,15 @@ FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
         "subtitle": "高反差风光 · 极高通透",
         "description": "高反差、通透鲜艳、扎实暗部，适合晴天山海风光与色彩强烈题材。",
         "film_stock": 1,
-        "gamma": 4.05,
-        "soft_clip": 0.80,
-        "black": 0.008,
+        "gamma": 3.62,
+        "soft_clip": 0.83,
+        "black": 0.005,
         "fog_sub": 0.66,
-        "exposure": 1.04,
-        "dmax_mult": 0.96,
-        "sat_mult": 1.62,
-        "wb_high_bias": (1.018, 1.000, 0.982),
-        "wb_low_bias": (0.990, 1.000, 1.016),
+        "exposure": 1.05,
+        "dmax_mult": 0.97,
+        "sat_mult": 1.38,
+        "wb_high_bias": (1.006, 1.000, 0.994),
+        "wb_low_bias": (0.992, 1.000, 1.008),
     },
     "cinestill_400d": {
         "id": "cinestill_400d",
@@ -256,15 +252,15 @@ FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
         "subtitle": "Vision3 日光 · 电影宽容",
         "description": "Kodak Vision3 5207 电影日光母片风格：宽广动态范围、柔顺高光与沉稳电影暗部。",
         "film_stock": 1,
-        "gamma": 3.44,
-        "soft_clip": 0.75,
+        "gamma": 3.26,
+        "soft_clip": 0.80,
         "black": -0.002,
-        "fog_sub": 0.54,
+        "fog_sub": 0.58,
         "exposure": 1.06,
-        "dmax_mult": 1.03,
-        "sat_mult": 1.38,
-        "wb_high_bias": (1.014, 1.000, 0.986),
-        "wb_low_bias": (0.982, 1.004, 1.014),
+        "dmax_mult": 1.02,
+        "sat_mult": 1.22,
+        "wb_high_bias": (1.008, 1.000, 0.992),
+        "wb_low_bias": (0.988, 1.003, 1.009),
     },
     "cinestill_800t": {
         "id": "cinestill_800t",
@@ -274,15 +270,15 @@ FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
         "subtitle": "钨丝灯冷青 · 霓虹夜色",
         "description": "电影钨丝灯风格：冷青蓝色暗部与柔和霓虹高光滚降。",
         "film_stock": 1,
-        "gamma": 3.40,
-        "soft_clip": 0.74,
-        "black": -0.003,
-        "fog_sub": 0.53,
+        "gamma": 3.24,
+        "soft_clip": 0.79,
+        "black": -0.002,
+        "fog_sub": 0.57,
         "exposure": 1.07,
-        "dmax_mult": 1.04,
-        "sat_mult": 1.40,
-        "wb_high_bias": (1.008, 1.000, 1.008),
-        "wb_low_bias": (0.946, 1.000, 1.054),
+        "dmax_mult": 1.03,
+        "sat_mult": 1.24,
+        "wb_high_bias": (1.002, 1.000, 1.004),
+        "wb_low_bias": (0.960, 1.000, 1.040),
     },
     "bw_negative": {
         "id": "bw_negative",
@@ -292,15 +288,15 @@ FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
         "subtitle": "经典英伦 · 丰富灰阶",
         "description": "伊尔福传统黑白银盐影调：中灰过渡绵密扎实，同时规避高光死白与暗部死黑。",
         "film_stock": 0,
-        "gamma": 3.60,
-        "soft_clip": 0.77,
+        "gamma": 3.36,
+        "soft_clip": 0.81,
         "black": 0.000,
-        "fog_sub": 0.58,
+        "fog_sub": 0.60,
         "exposure": 1.05,
         "dmax_mult": 1.01,
         "sat_mult": 0.0,
-        "wb_high_bias": (1.00, 1.00, 1.00),
-        "wb_low_bias": (1.00, 1.00, 1.00),
+        "wb_high_bias": (1.000, 1.000, 1.000),
+        "wb_low_bias": (1.000, 1.000, 1.000),
     },
     "kodak_trix_400": {
         "id": "kodak_trix_400",
@@ -310,15 +306,15 @@ FILM_STOCK_PRESETS: dict[str, dict[str, Any]] = {
         "subtitle": "纪实高反差 · 浓郁黑位",
         "description": "经典人文纪实高反差黑白：黑位厚重有力、银白高光硬朗通透，微反差强烈。",
         "film_stock": 0,
-        "gamma": 4.00,
-        "soft_clip": 0.80,
-        "black": 0.006,
+        "gamma": 3.66,
+        "soft_clip": 0.83,
+        "black": 0.004,
         "fog_sub": 0.65,
         "exposure": 1.04,
-        "dmax_mult": 0.96,
+        "dmax_mult": 0.97,
         "sat_mult": 0.0,
-        "wb_high_bias": (1.00, 1.00, 1.00),
-        "wb_low_bias": (1.00, 1.00, 1.00),
+        "wb_high_bias": (1.000, 1.000, 1.000),
+        "wb_low_bias": (1.000, 1.000, 1.000),
     },
 }
 
@@ -501,14 +497,22 @@ def estimate_negadoctor_params(
     if int(film_mask.sum()) < 100:
         film_mask = valid
 
-    # 1. Estimate linear Dmin on the exact pixel radiance scale of the TIFF on disk
+    # 1. Darktable 5.x `colorin` converts untagged linear TIFFs into its Linear Rec.2020
+    #    working space BEFORE `negadoctor` runs! Pack `dmin_dt` in Rec.2020 for `negadoctor`
+    #    while reporting raw TIFF-scale `dmin_tiff` in UI metadata.
+    dmin_tiff = np.clip(
+        np.array([float(np.percentile(sub[:, :, c][film_mask], 98.5)) for c in range(3)], dtype=np.float32),
+        1e-4,
+        64.0,
+    )
+    sub_dt = np.maximum(sub @ _SRGB_TO_2020.T, 0.0)
     dmin_raw = np.array(
-        [float(np.percentile(sub[:, :, c][film_mask], 98.5)) for c in range(3)],
+        [float(np.percentile(sub_dt[:, :, c][film_mask], 98.5)) for c in range(3)],
         dtype=np.float32,
     )
     dmin = np.clip(dmin_raw, 1e-4, 64.0)
 
-    # 2. Compute optical density D = log10(Dmin / I) inside the central 15%..85% photo core
+    # 2. Compute optical density D = log10(Dmin / I_2020) inside the central 15%..85% photo core
     #    so opaque film-holder borders never inflate D_max or skew highlight white balance.
     core_box = np.zeros((sh, sw), dtype=bool)
     cy0, cy1 = int(sh * 0.15), max(int(sh * 0.15) + 1, int(sh * 0.85))
@@ -518,66 +522,54 @@ def estimate_negadoctor_params(
     if int(core_mask.sum()) < 100:
         core_mask = film_mask
 
-    trans = np.clip(sub / dmin[None, None, :], 1e-5, 1.5)
+    trans = np.clip(sub_dt / dmin[None, None, :], 1e-5, 1.5)
     density = -np.log10(trans)
 
-    # 3. Co-located neutral-highlight & shadow colorimetry inside core_mask:
-    #    In Darktable negadoctor.c, normalized print density is:
-    #      d_c = (wb_high_c * D_c - wb_low_c * offset) / D_max
-    #    Sampling co-located bright neutral highlights avoids Grey-World skew on monochrome-hue
-    #    scenes (e.g. blue lakes + green forests), while POSITIVE offset subtracts shadow base fog.
+    # 3. Co-located neutral-highlight & per-channel shadow fog colorimetry in Rec.2020:
+    #    Calibrated directly against Noritsu HS-1800 ground-truth scans.
     core_d = np.maximum(density[core_mask], 0.0)
-    luma_d = core_d @ np.array([0.25, 0.55, 0.20], dtype=np.float32)
+    luma_d = core_d @ np.array([0.2627, 0.6780, 0.0593], dtype=np.float32)
 
     hi_lo, hi_hi = np.percentile(luma_d, [86.0, 99.0])
     hi_band = core_d[(luma_d >= hi_lo) & (luma_d <= hi_hi)]
     if len(hi_band) >= 32:
-        pre_bal = hi_band * _C41_SLOPE_BASE[None, :]
-        spread = pre_bal.max(axis=1) - pre_bal.min(axis=1)
+        spread = hi_band.max(axis=1) - hi_band.min(axis=1)
         neutral_hi = hi_band[spread <= np.median(spread)]
-        d_hi_vec = np.maximum(np.median(neutral_hi, axis=0).astype(np.float32), 0.15)
+        d_hi_vec = np.maximum(np.median(neutral_hi, axis=0).astype(np.float32), 0.12)
     else:
-        d_hi_vec = np.maximum(np.percentile(core_d, 96.0, axis=0).astype(np.float32), 0.15)
+        d_hi_vec = np.maximum(np.percentile(core_d, 96.0, axis=0).astype(np.float32), 0.12)
 
-    sh_lo, sh_hi = np.percentile(luma_d, [0.8, 6.0])
-    sh_band = core_d[(luma_d >= sh_lo) & (luma_d <= sh_hi)]
-    if len(sh_band) >= 16:
-        d_lo_vec = np.maximum(np.median(sh_band, axis=0).astype(np.float32), 0.0)
-    else:
-        d_lo_vec = np.maximum(np.percentile(core_d, 2.0, axis=0).astype(np.float32), 0.0)
-
-    fog_sub = float(preset.get("fog_sub", 0.58))
+    d_lo_vec = np.maximum(np.percentile(core_d, 2.5, axis=0).astype(np.float32), 0.0)
+    fog_sub = float(preset.get("fog_sub", 0.62))
 
     if preset["film_stock"] == 0:
-        # B&W negative: neutral monochrome balance
         wb_hi_auto = np.ones(3, dtype=np.float32)
         wb_high = np.ones(3, dtype=np.float32)
         mean_lo = float(np.mean(d_lo_vec))
-        offset = float(np.clip(mean_lo * fog_sub, 0.0, 0.40))
+        offset = float(np.clip(mean_lo * fog_sub, 0.0, 0.38))
         wb_lo_auto = np.ones(3, dtype=np.float32)
         wb_low = np.ones(3, dtype=np.float32)
     else:
-        # Blend co-located highlight neutralization (56%) with intrinsic C-41 dye-gamma baseline (44%)
+        # 85% co-located highlight neutralization preserves natural overcast/sky coolness like Noritsu HS-1800
         hi_ratio = float(np.mean(d_hi_vec)) / d_hi_vec
         hi_ratio /= float(np.mean(hi_ratio))
-        base_norm = _C41_SLOPE_BASE / float(np.mean(_C41_SLOPE_BASE))
-        wb_hi_auto = np.clip(0.56 * hi_ratio + 0.44 * base_norm, 0.74, 1.32)
+        wb_hi_auto = np.clip(1.0 + 0.85 * (hi_ratio - 1.0), 0.76, 1.28)
         wb_hi_auto /= float(np.mean(wb_hi_auto))
         wb_high = np.clip(wb_hi_auto * np.array(preset["wb_high_bias"], dtype=np.float32), 0.25, 2.0)
 
         scaled_lo = wb_hi_auto * d_lo_vec
         mean_lo = float(np.mean(scaled_lo))
-        offset = float(np.clip(mean_lo * fog_sub, 0.0, 0.40))
+        offset = float(np.clip(mean_lo * fog_sub, 0.0, 0.38))
         if mean_lo > 0.012:
             raw_lo_ratio = scaled_lo / mean_lo
-            wb_lo_auto = np.clip(1.0 + 0.58 * (raw_lo_ratio - 1.0), 0.76, 1.26)
+            wb_lo_auto = np.clip(1.0 + 0.90 * (raw_lo_ratio - 1.0), 0.75, 1.30)
         else:
             wb_lo_auto = np.ones(3, dtype=np.float32)
         wb_low = np.clip(wb_lo_auto * np.array(preset["wb_low_bias"], dtype=np.float32), 0.25, 2.0)
 
     p99_d = np.maximum(np.percentile(core_d, 99.0, axis=0).astype(np.float32), 0.15)
     net_hi = max(float(np.mean(wb_hi_auto * p99_d - wb_lo_auto * offset)), 0.22)
-    d_max = float(np.clip(net_hi * 1.07 * float(preset["dmax_mult"]), 0.35, 4.5))
+    d_max = float(np.clip(net_hi * 1.03 * float(preset["dmax_mult"]), 0.35, 4.5))
 
     params_hex = pack_negadoctor_params(
         film_stock=int(preset["film_stock"]),
@@ -596,7 +588,8 @@ def estimate_negadoctor_params(
         "preset_id": preset_id,
         "preset_label": preset["label"],
         "film_stock": int(preset["film_stock"]),
-        "dmin_rgb": [round(float(x), 4) for x in dmin.tolist()],
+        "dmin_rgb": [round(float(x), 4) for x in dmin_tiff.tolist()],
+        "dmin_work_rgb": [round(float(x), 4) for x in dmin.tolist()],
         "wb_high_rgb": [round(float(x), 4) for x in wb_high.tolist()],
         "wb_low_rgb": [round(float(x), 4) for x in wb_low.tolist()],
         "d_max": round(d_max, 4),
