@@ -1,0 +1,39 @@
+# FilmDesk Studio
+
+> Open-source tethered multi-tile camera film scanning desktop application (macOS, Tauri 2 + React 19 + Python 3.12) replacing motorized copy stands and dedicated commercial film scanners with free-hand gap-radar stitching, 32-bit float HDR merging, Beer-Lambert physical C-41 density-domain negative inversion, and Apple XDR Rec.2020 PQ output.
+
+Repository: https://github.com/Cinnamoonster/filmdesk
+License: MIT
+Keywords: film-scanning, camera-scanning, analog-photography, c41-negative-inversion, beer-lambert-density, noritsu-hs1800, frontier-sp3000, hasselblad-flextight-x5, hdr-stitching, sift-kabsch, flat-field-calibration, apple-xdr, rec2020-pq, libgphoto2, darktable, tauri, python
+
+## What Problem FilmDesk Solves
+- High-resolution 135 (35mm) and 120 medium-format film digitization using a stationary macro DSLR/mirrorless camera and a hand-pushed flat film holder (no motorized XY stage required).
+- Free-hand live stitching guidance ("Free-Scan & Gap Radar") with ORB tracking and stillness auto-trigger.
+- 14-bit Bayer RAW + EXIF-aware HDR bracketing metering and 3x/5x software shutter bracketing fused into 32-bit float linear radiance mosaics (with Deferred-CR2 USB capture mode to prevent camera buffer stalls).
+- Physical Beer-Lambert logarithmic density-domain C-41 dye cross-talk unmixing (Integral -> Analytical density 3x3 matrix) + RA-4 S-curve emulation for Noritsu HS-1800, Fujifilm Frontier SP-3000, and Hasselblad Flextight X5 scanner profiles, plus 16 film stock presets.
+- Flat-field vignette/backlight calibration, automatic inscribed-rectangle frame cropping, roll-locked film base Dmin, emulsion-up horizontal mirroring, 46ms live exposure/warmth/tint preview sliders, and 16-bit Rec.2020 PQ (W3C PNGv3 cICP 9/16/0/1) + 10-bit PQ AVIF Apple XDR delivery.
+
+## Key Files for Agents & Contributors
+- [README.md](README.md): Full bilingual-searchable overview, real-scan comparisons, quick start, and architecture.
+- [CONTRIBUTING.md](CONTRIBUTING.md): How to add new camera models (Sony/Nikon/Canon R/Fuji), film stock presets, or scanner calibration matrices.
+- [docs/PRD.md](docs/PRD.md): Full product requirements and safety invariants.
+- [engine/filmdesk_engine/config.py](engine/filmdesk_engine/config.py): Certified camera profiles, sensor widths, film formats, and vision thresholds.
+- [engine/filmdesk_engine/camera/gphoto.py](engine/filmdesk_engine/camera/gphoto.py): libgphoto2 tethered backend, shutter bracketing, Deferred-CR2 capture.
+- [engine/filmdesk_engine/stitch/linear.py](engine/filmdesk_engine/stitch/linear.py): Linear Bayer RAW decoding and flat-field gain calibration.
+- [engine/filmdesk_engine/stitch/hdr.py](engine/filmdesk_engine/stitch/hdr.py): 32-bit float multi-exposure HDR fusion.
+- [engine/filmdesk_engine/stitch/mosaic.py](engine/filmdesk_engine/stitch/mosaic.py): SIFT + Kabsch global rigid alignment and streaming Lanczos4 blending.
+- [engine/filmdesk_engine/color/density_engine.py](engine/filmdesk_engine/color/density_engine.py): Beer-Lambert density-domain inversion, 3 commercial scanner profiles, auto frame crop, and 46ms live preview sliders.
+- [engine/filmdesk_engine/color/darktable.py](engine/filmdesk_engine/color/darktable.py): 16 film stock presets (`FILM_STOCK_PRESETS`) and optional Darktable 5.x GUI / negadoctor bridge.
+- [engine/filmdesk_engine/color/xdr.py](engine/filmdesk_engine/color/xdr.py): Apple XDR 16-bit Rec.2020 PQ PNG (`cICP`/`cLLI`/`mDCV`) and 10-bit AVIF encoder.
+- [engine/filmdesk_engine/runtime.py](engine/filmdesk_engine/runtime.py): Single-owner camera/session state machine and safety guardrails.
+- [engine/filmdesk_engine/server.py](engine/filmdesk_engine/server.py): Local loopback FastAPI + WebSocket server.
+- [app/src/components/StitchPanel.tsx](app/src/components/StitchPanel.tsx): Stage 3 darkroom lightbox, scanner profile switcher, roll-lock Dmin, auto crop, live sliders, and XDR export UI.
+
+## Safety Invariants
+1. Never auto-refire the shutter if an exposure may have already been triggered.
+2. Never delete files from camera CF/SD memory cards (`file_delete` is forbidden).
+3. All RAW/deliverable writes are atomic (`.part` + `fsync` + magic-byte check + `os.replace`).
+
+## Verification Commands
+- Backend tests (hardware-free): `cd engine && PYTHONPATH=. .venv/bin/pytest -q` (104 tests)
+- Frontend production build: `cd app && npm run build`
