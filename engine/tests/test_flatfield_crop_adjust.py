@@ -210,3 +210,132 @@ def test_color_http_live_preview_reset_and_exports(tmp_path, monkeypatch):
         assert neutral["auto_crop"] and cv.imread(path).mean() > live.mean()
         assert not client.post(crop, json={"enabled": False}).json()["auto_crop"]
         assert cv.imread(path).shape[:2] == (270, 380)
+
+
+def test_hdr_flat_field_post_merge_order_experiment_c():
+    """Review Experiment C: flat-field gain < 1.0 must never disguise saturated +2 EV highlights."""
+    from filmdesk_engine.stitch.hdr import merge_bracket_linear
+
+    gain = np.full((16, 16, 3), 0.8, dtype=np.float32)
+    # True 0-EV radiance = 0.40 -> -2 EV = 0.10, 0 EV = 0.40, +2 EV = 1.60 (clipped at 1.00)
+    f_0 = np.full((16, 16, 3), round(0.40 * 65535), dtype=np.uint16)
+    f_m2 = np.full((16, 16, 3), round(0.10 * 65535), dtype=np.uint16)
+    f_p2 = np.full((16, 16, 3), 65535, dtype=np.uint16)
+
+    merged = merge_bracket_linear([(f_0, 1.0), (f_m2, 0.25), (f_p2, 4.0)], flat_field=gain)
+    # Exact target is 0.40 * 0.8 = 0.32000 (not the pre-flat bug value 0.22857)
+    assert abs(float(merged[8, 8, 0]) - 0.32) < 1e-3
+
+    # Also verify gain > 1.0 doesn't clip float32 radiance
+    gain_hi = np.full((16, 16, 3), 1.4, dtype=np.float32)
+    merged_hi = merge_bracket_linear([(f_0, 1.0), (f_m2, 0.25), (f_p2, 4.0)], flat_field=gain_hi)
+    assert abs(float(merged_hi[8, 8, 0]) - 0.56) < 1e-3
+
+
+def test_full_roll_lock_zero_drift_experiment_a_and_recipe_sidecar(tmp_path):
+    """Review Experiment A: full-parameter roll lock renders identical patch with zero drift."""
+    import json
+
+    b = np.array([0.80, 0.52, 0.32], dtype=np.float32)
+
+    def make_scene(p: float) -> Path:
+        h, w = 200, 200
+        g = np.linspace(0.05, 1.35, w, dtype=np.float32)
+        d = np.repeat(np.repeat(g[None, :, None], h, axis=0), 3, axis=2)
+        d[:, 140:, 0] = np.clip(d[:, 140:, 0] + p * 0.02, 0.02, 1.8)
+        d[:, 140:, 2] = np.clip(d[:, 140:, 2] - p * 0.02, 0.02, 1.8)
+        d[90:110, 90:110, :] = 0.70  # fixed identical neutral patch in center
+        lin = np.clip(b[None, None, :] * (10.0 ** (-d)), 0.0, 1.0)
+        p_tif = tmp_path / f"scene_{p:+.0f}.tif"
+        tif.imwrite(p_tif, np.rint(lin * 65535.0).astype(np.uint16), photometric="rgb")
+        return p_tif
+
+    ref_tif = make_scene(0.0)
+    recipe = density.extract_roll_recipe(
+        ref_tif, scanner_profile="noritsu_hs1800", preset_id="fuji_c400", neutralize_highlights=True,
+    )
+    assert recipe["dmin"] and recipe["d_floor"] and recipe["slope"] and recipe["d_white"] > 0
+    assert recipe["xdr_anchor"] > 0
+
+    center_patches = []
+    for p in (-20.0, -10.0, 0.0, 10.0, 20.0):
+        src_tif = make_scene(p)
+        out_tif = tmp_path / f"out_{p:+.0f}.tif"
+        res = density.grade_with_density_engine(
+            src_tif,
+            preset_id="fuji_c400",
+            scanner_profile="noritsu_hs1800",
+            output_path=out_tif,
+            locked_recipe=recipe,
+        )
+        assert res["roll_lock_mode"] == "full"
+        recipe_file = Path(res["recipe_path"])
+        assert recipe_file.is_file()
+        saved = json.loads(recipe_file.read_text(encoding="utf-8"))
+        assert saved["roll_lock_mode"] == "full"
+        assert saved["dmin"] == recipe["dmin"]
+        y = tif.imread(out_tif)
+        center_patches.append(y[100, 100].copy())
+
+    for patch in center_patches[1:]:
+        np.testing.assert_array_equal(patch, center_patches[0])
+
+
+def test_neutralize_highlights_toggle_preserves_warm_cast(tmp_path):
+    """Disabling highlight neutralization preserves authentic warm highlight cast (e.g. sunset)."""
+    b = np.array([0.80, 0.52, 0.32], dtype=np.float32)
+    h, w = 200, 200
+    g = np.linspace(0.10, 1.25, w, dtype=np.float32)
+    d = np.repeat(np.repeat(g[None, :, None], h, axis=0), 3, axis=2)
+    # Warm sunset cast: higher red density, lower blue density in highlights
+    d[:, :, 0] *= 1.18
+    d[:, :, 2] *= 0.82
+    lin = np.clip(b[None, None, :] * (10.0 ** (-d)), 0.0, 1.0)
+    src = tmp_path / "sunset.tif"
+    tif.imwrite(src, np.rint(lin * 65535.0).astype(np.uint16), photometric="rgb")
+
+    out_neut = tmp_path / "sunset_neut.tif"
+    out_raw = tmp_path / "sunset_raw.tif"
+    density.grade_with_density_engine(src, output_path=out_neut, neutralize_highlights=True)
+    density.grade_with_density_engine(src, output_path=out_raw, neutralize_highlights=False)
+
+    y_neut = tif.imread(out_neut).astype(np.float32)
+    y_raw = tif.imread(out_raw).astype(np.float32)
+    # With neutralization off, highlight R/B warmth ratio must remain noticeably stronger
+    ratio_neut = float(y_neut[100, 175, 0] / max(y_neut[100, 175, 2], 1.0))
+    ratio_raw = float(y_raw[100, 175, 0] / max(y_raw[100, 175, 2], 1.0))
+    assert ratio_raw > ratio_neut * 1.15
+
+
+def test_roll_lock_http_endpoints_and_exposure_mismatch_warning(tmp_path):
+    eng = FilmDeskEngine(workspace=tmp_path, initial_mode="idle")
+    eng.meta = {"model": "Canon EOS 5D Mark II", "shutterspeed": "1/30", "iso": "100"}
+    src = tmp_path / "mosaic.tif"
+    tif.imwrite(src, negative_ramp(), photometric="rgb")
+    eng.last_mosaic_path = str(src)
+
+    with TestClient(create_app(eng, "token")) as client:
+        assert client.post("/api/color/neutralize-highlights", json={"enabled": False}).status_code == 403
+        client.headers.update({"X-Desk": "token"})
+
+        res_nh = client.post("/api/color/neutralize-highlights", json={"enabled": False}).json()
+        assert res_nh["ok"] and res_nh["neutralize_highlights"] is False
+
+        res_full = client.post("/api/color/lock-dmin", json={"mode": "full"}).json()
+        assert res_full["ok"] and res_full["roll_lock_mode"] == "full"
+        assert res_full["locked_roll_recipe"] is not None
+        assert client.get("/api/state").json()["roll_lock_warning"] == ""
+
+        # Change camera shutter speed -> warning must immediately appear
+        eng.meta["shutterspeed"] = "1/15"
+        eng.publish()
+        warn = client.get("/api/state").json()["roll_lock_warning"]
+        assert "1/30" in warn and "1/15" in warn
+
+        res_dmin = client.post("/api/color/lock-dmin", json={"mode": "dmin"}).json()
+        assert res_dmin["ok"] and res_dmin["roll_lock_mode"] == "dmin"
+        assert res_dmin["locked_roll_recipe"] is None
+
+        res_clr = client.post("/api/color/clear-dmin").json()
+        assert res_clr["ok"] and res_clr["roll_lock_mode"] == "off"
+        assert client.get("/api/state").json()["roll_lock_warning"] == ""

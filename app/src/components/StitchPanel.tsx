@@ -30,8 +30,9 @@ interface StitchPanelProps {
   onSelectScannerProfile: (profileId: string) => void;
   onToggleFlipHorizontal: (enabled: boolean) => void;
   onPreviewChange: (action: GradeAdjustments | "reset" | boolean) => Promise<void>;
-  onLockRollDmin: () => void;
+  onLockRollDmin: (mode?: "dmin" | "full") => void;
   onClearRollDmin: () => void;
+  onToggleNeutralizeHighlights: (enabled: boolean) => void;
   onSelectPreset: (presetId: string) => void;
   onToggleAutoGrade: (enabled: boolean) => void;
   onGradePreset: (presetId: string, format: "tiff16" | "jpeg") => void;
@@ -94,6 +95,7 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
   onPreviewChange,
   onLockRollDmin,
   onClearRollDmin,
+  onToggleNeutralizeHighlights,
   onSelectPreset,
   onToggleAutoGrade,
   onGradePreset,
@@ -268,7 +270,7 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
                   : "完成至少 2 格 RAW 实拍后即可在此拼接与去色罩出片"}
               </div>
               <div className="muted">
-                FilmDesk 将自动校正手推微旋角，生成 16/32-bit 线性无损母版，并自动调用 Darktable negadoctor 去除胶片橙色片基。
+                FilmDesk 将自动校正手推微旋角，生成 16/32-bit 线性无损归档母版，并通过内置密度域反相引擎直出正片（亦保留 Darktable GUI 手动精修出口）。
               </div>
               {!isDemo && complete && !lock && (
                 <button
@@ -374,7 +376,7 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
           </div>
 
           <div className="muted" style={{ fontSize: 11.5, marginBottom: 6 }}>
-            扫描仪色彩内核（对数密度域 3×3 染料解串扰 + RA-4 曲线）：
+            扫描仪风格预设（对数密度域 3×3 经验解串扰矩阵 + 特征曲线）：
           </div>
           <div className="brand-filter-bar" style={{ marginBottom: 6 }}>
             {scannerList.map((s) => (
@@ -394,7 +396,7 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
             {currentScanner.description}
           </div>
 
-          {/* Roll-Lock Dmin + Emulsion-Up Horizontal Flip */}
+          {/* Roll-Lock Recipe / Dmin + Highlight Neutralize + Flip + Auto Crop */}
           <div
             className="note-box"
             style={{
@@ -410,11 +412,11 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
                 {lockedDmin ? (
                   <>
                     <Lock size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
-                    整卷片基已锁：
+                    {packet.roll_lock_mode === "full" ? "整卷全参数已锁：" : "仅锁片基 Dmin："}
                     <code className="mono">{lockedDmin.map((v) => v.toFixed(3)).join(" / ")}</code>
                   </>
                 ) : (
-                  <span className="muted">整卷片基：逐格自动估算（可锁定防夜景/雪景漂移）</span>
+                  <span className="muted">整卷模式：未锁定（当前为逐帧自动估算）</span>
                 )}
               </span>
               {lockedDmin ? (
@@ -429,18 +431,44 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
                   解锁
                 </button>
               ) : (
-                <button
-                  type="button"
-                  disabled={lock || (!hasMosaic && !packet.last_dmin_rgb)}
-                  style={{ padding: "2px 8px", fontSize: 11 }}
-                  onClick={onLockRollDmin}
-                  title="锁定当前胶片片基 Dmin，连扫同卷下一格自动沿用"
-                >
-                  <Lock size={11} />
-                  锁定给整卷
-                </button>
+                <div className="row" style={{ gap: 4 }}>
+                  <button
+                    type="button"
+                    disabled={lock || !hasMosaic}
+                    style={{ padding: "2px 7px", fontSize: 11 }}
+                    onClick={() => onLockRollDmin("full")}
+                    title="固定当前整套分析参数（片基+黑位+斜率+白点+XDR锚点），同卷相同灰块零漂移"
+                  >
+                    <Lock size={11} />
+                    全参数锁整卷
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={lock || (!hasMosaic && !packet.last_dmin_rgb)}
+                    style={{ padding: "2px 6px", fontSize: 11 }}
+                    onClick={() => onLockRollDmin("dmin")}
+                    title="仅锁定片基 Dmin，仍保留逐帧自动黑白场"
+                  >
+                    仅锁片基
+                  </button>
+                </div>
               )}
             </div>
+            {packet.roll_lock_warning && (
+              <div style={{ fontSize: 11, color: "#f59e0b" }}>
+                ⚠ {packet.roll_lock_warning}
+              </div>
+            )}
+            <label className="row muted" style={{ cursor: "pointer", fontSize: 11.5 }}>
+              <input
+                type="checkbox"
+                checked={packet.neutralize_highlights ?? true}
+                disabled={lock || packet.roll_lock_mode === "full"}
+                onChange={(e) => onToggleNeutralizeHighlights(e.target.checked)}
+              />
+              自动中和高光色偏（拍日落、暖光室内或蓝调雪地可取消勾选保留环境色）
+            </label>
             <label className="row muted" style={{ cursor: "pointer", fontSize: 11.5 }}>
               <input
                 type="checkbox"

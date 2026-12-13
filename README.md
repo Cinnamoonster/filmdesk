@@ -42,12 +42,14 @@
 ### 1. 32-bit 线性橙罩负片母版 → 比尔-朗伯物理密度域直出正片
 <img src="docs/assets/pipeline-comparison.jpg" alt="Raw 32-bit Linear C-41 Negative vs FilmDesk Beer-Lambert Physical Density Engine" width="100%" />
 
-### 2. 三大商用扫描仪色彩内核实时切换（同底片 · 零手动调色）
-<img src="docs/assets/scanner-profiles-compare.jpg" alt="Noritsu HS-1800 vs Fujifilm Frontier SP-3000 vs Hasselblad Flextight X5 Scanner Profiles" width="100%" />
+### 2. 三大商用扫描仪风格预设实时切换（同底片 · 零手动调色）
+<img src="docs/assets/scanner-profiles-compare.jpg" alt="Noritsu HS-1800 vs Fujifilm Frontier SP-3000 vs Hasselblad Flextight X5 Scanner Style Presets" width="100%" />
 
-- **诺日士 Noritsu HS-1800（默认）**：基于真实 HS-1800 实扫样本像素级对标，宽动态、清透中性白点、干净颗粒与真实松林/远山层次；
-- **富士 Frontier SP-3000**：中高反差 RA-4 曲线、标志性暖阳高光与微青暗部，并附带 **Oklab 仅色度颗粒平滑**（保留 100% 亮度锐度与胶片颗粒感）；
-- **哈苏 Flextight X5 归档**：平直高宽容度 16-bit 母版，为 Lightroom / DaVinci Resolve 精修留足高暗部余量。
+> **科学边界说明**：FilmDesk 明确区分 **「线性数字化归档母版」**（未反相的原始 RAW + 32-bit 浮点线性拼接 TIFF，真正用于长期留底与后续标定重算）与 **「经验密度域风格渲染」**（以下扫描仪与胶卷预设基于对数光密度域的 3×3 经验解串扰矩阵与特征曲线，参考商用机扫视觉审美调校，**尚非经过标准色卡 ΔE00 实测标定的仪器级逆向还原**）。
+
+- **Noritsu HS-1800 风格（默认）**：参考冲印店 HS-1800 视觉风格调校，宽动态、清透中性白点与干净颗粒；
+- **Frontier SP-3000 风格**：中高反差经验特征曲线、暖阳高光与微青暗部，并附带 **Oklab 仅色度颗粒平滑**（保留亮度锐度与胶片颗粒感）；
+- **Flextight X5 风格**：平直宽容度预设，留出更多高暗部调色余量（若追求无损长期归档，请以拼接输出的 32-bit 线性负片 TIFF 与原始 CR2 为准）。
 
 ---
 
@@ -72,18 +74,18 @@ flowchart LR
    自动驱动相机在静止机位完成 `3 张 (±1.5 / ±2.0 EV)` 或 `5 张 (±1.5 EV)` 多档快门连拍；默认开启 **Deferred-CR2** 模式（拍摄时仅回传 `0 EV` 预览 JPG 提速防 USB 拥塞，拼接前自动 USB 批量回传或读卡器一键导入 CR2），逐通道剔除暗电流与饱和削波，融合为 `IEEE float32` 线性辐射度图块。
 4. **空白灯板平场暗角校准（Flat-Field Calibration）& SIFT+Kabsch 刚体拼接**
    拍摄 1 张空白灯板即可生成高斯平滑归一化平场增益图，在解码阶段逐通道消除微距镜头暗角与灯板亮度不均；随后通过 SIFT + Kabsch 全局刚体平差校正手推微旋角（`±5°`），流式 `Lanczos4` 羽化输出 6,000 万至数亿像素无损线性 TIFF 母版。
-5. **比尔-朗伯物理密度域去色罩引擎（3 大扫描仪内核 × 16 款胶卷预设）**
-   直接在对数光密度空间执行 3×3 染料去串扰（严格保持中性灰不变）与 RA-4 S 型特征曲线反相，彻底摆脱传统 sRGB 预混色带来的偏黄与低饱和问题；全尺寸 6,000 万像素 16-bit 出片仅需约 **7.5 秒**（零外部依赖，同时完整保留一键「打开 Darktable GUI 精修」出口）。
-   - **内置 16 款胶卷预设（按品牌筛选）**：
+5. **对数密度域去色罩与风格引擎（3 大扫描仪风格 × 16 款胶卷风格预设）**
+   直接在对数光密度空间执行 3×3 经验解串扰矩阵（行和为 1 保持中性灰稳定）与经验肩部/趾部特征曲线反相，全尺寸 6,000 万像素 16-bit 出片仅需约 **7.5 秒**（零外部依赖，同时完整保留一键「打开 Darktable GUI 精修」出口，且每次出片自动保存 `*_recipe.json` 以便 100% 复算）。
+   - **内置 16 款胶卷风格预设（按品牌筛选，参数化审美曲线，非逐卷实测光谱模型）**：
      - **富士 Fuji**：`Fuji C400`、`Superia X-TRA 400`、`Fuji C200`、`Pro 400H`、`Natura 1600`
      - **柯达 Kodak**：`Portra 160/400`、`Portra 800`、`Gold 200`、`UltraMax 400`、`ColorPlus 200`、`Ektar 100`
      - **电影卷 Cine**：`CineStill 400D / Vision3 250D`、`CineStill 800T / Vision3 500T`
      - **黑白 B&W**：`Ilford HP5 / FP4`、`Kodak Tri-X 400 / Acros`
      - **默认基准**：`诺日士标准中性`
-6. **暗房 46ms 实时微调 · 自动画框裁切 · 整卷片基锁定 · 药膜面镜像**
+6. **暗房 46ms 实时微调 · 自动画框裁切 · 全参数整卷锁定 · 关闭高光中和 · 药膜面镜像**
    - **暗房三滑块**：`曝光 (±1.5 EV)`、`色温 (冷↔暖)`、`色调 (绿↔品红)`，拖动后 **46 毫秒** 实时刷新预览，正式出片 TIFF 与 XDR 自动同步；
    - **一键自动紧贴画框裁切（Auto Frame Crop）**：单调栈最大有效内接矩形算法自动裁掉四边片夹黑框与齿孔毛刺；
-   - **整卷片基锁定（Roll-Lock Dmin）**：锁定片基后连扫同卷下一格自动沿用，彻底防止夜景/雪景单格色温漂移；
+   - **全参数整卷锁定（Roll-Lock Full Recipe）**：支持「全参数锁整卷（固定片基 `Dmin` + 黑位 + 通道斜率 + 白点 + XDR 锚点，并绑定翻拍快门/ISO/平场状态，变更时自动告警）」与「仅锁片基」，确保同卷相同灰块零漂移；同时提供 **「关闭自动高光中和」** 开关，拍日照金山、晚霞、暖光室内与蓝调雪地时完整保留环境色；
    - **药膜面水平镜像回正**：药膜面朝上翻拍获最佳锐度、防牛顿环，导出自动水平镜像回正。
 7. **Apple XDR 真 HDR 交付（Rec.2020 · PQ ST 2084）**
    共享同一套物理密度域引擎、扫描仪内核、自动裁切与暗房微调，直出注入 W3C PNGv3 `cICP (9/16/0/1)` + `cLLI` + `mDCV` 元数据的 16-bit Rec.2020 PQ PNG 及可选 10-bit PQ AVIF，在 MacBook Pro / Pro Display XDR / iPhone 上直接激发 600–1600 nit 硬件高光。

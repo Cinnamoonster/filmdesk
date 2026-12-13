@@ -161,6 +161,11 @@ class SourcePathPayload(BaseModel):
     source_path: str | None = None
 
 
+class LockDminPayload(BaseModel):
+    source_path: str | None = None
+    mode: str = "full"
+
+
 def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -306,6 +311,14 @@ def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
         require_token(x_desk)
         return engine.set_flip_horizontal(payload.enabled)
 
+    @app.post("/api/color/neutralize-highlights")
+    def set_neutralize_highlights(
+        payload: TogglePayload,
+        x_desk: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        require_token(x_desk)
+        return engine.set_neutralize_highlights(payload.enabled)
+
     def preview_adjust(**options: Any) -> dict[str, Any]:
         try:
             return engine.preview_adjust(**options)
@@ -354,13 +367,14 @@ def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
 
     @app.post("/api/color/lock-dmin")
     async def lock_roll_dmin(
-        payload: SourcePathPayload | None = None,
+        payload: LockDminPayload | None = None,
         x_desk: str | None = Header(default=None),
     ) -> dict[str, Any]:
         require_token(x_desk)
         try:
             src_path = payload.source_path if payload is not None else None
-            return await asyncio.to_thread(engine.lock_roll_dmin, src_path)
+            mode = payload.mode if payload is not None else "full"
+            return await asyncio.to_thread(engine.lock_roll_dmin, src_path, mode)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

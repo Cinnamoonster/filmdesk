@@ -28,7 +28,7 @@ from .color import (
     grade_with_darktable_preset,
     open_in_darktable,
 )
-from .color.density_engine import clamp_adjustments
+from .color.density_engine import clamp_adjustments, extract_roll_recipe
 from .color.xdr import _validate_luminance
 from .config import TOLERANCE_PRESETS, VisionThresholds, default_workspace_dir, lookup_profile
 from .session import (
@@ -129,6 +129,10 @@ class FilmDeskEngine:
         self.auto_crop = False
         self.locked_dmin_rgb: list[float] | None = None
         self.locked_dmin_source: str = ""
+        self.neutralize_highlights: bool = True
+        self.roll_lock_mode: str = "off"
+        self.locked_roll_recipe: dict[str, Any] | None = None
+        self.roll_lock_exposure: dict[str, Any] | None = None
         self.auto_grade_darktable: bool = True
         self.auto_open_darktable: bool = False
         self.defer_raw: bool = True
@@ -424,6 +428,10 @@ class FilmDeskEngine:
             **self._grade_adjustments(),
             "locked_dmin_rgb": self.locked_dmin_rgb,
             "locked_dmin_source": self.locked_dmin_source,
+            "roll_lock_mode": self.roll_lock_mode,
+            "locked_roll_recipe": self.locked_roll_recipe,
+            "roll_lock_warning": self._compute_roll_lock_warning(),
+            "neutralize_highlights": self.neutralize_highlights,
             "auto_grade_darktable": self.auto_grade_darktable,
             "auto_open_darktable": self.auto_open_darktable,
             "defer_raw": self.defer_raw,
@@ -708,6 +716,8 @@ class FilmDeskEngine:
                         flip_horizontal=self.flip_horizontal,
                         locked_dmin=self.locked_dmin_rgb,
                         flat_field_path=self.flat_field_path,
+                        neutralize_highlights=self.neutralize_highlights,
+                        locked_recipe=self._active_locked_recipe(),
                         **self._grade_adjustments(),
                     )
                     self.last_hdr_mosaic = result['hdr_mosaic']
@@ -742,6 +752,8 @@ class FilmDeskEngine:
                             scanner_profile=self.scanner_profile,
                             flip_horizontal=self.flip_horizontal,
                             locked_dmin=self.locked_dmin_rgb,
+                            neutralize_highlights=self.neutralize_highlights,
+                            locked_recipe=self._active_locked_recipe(),
                             **self._grade_adjustments(),
                         )
                         self.last_graded_path = grade_res["output"]
@@ -758,6 +770,8 @@ class FilmDeskEngine:
                         prev_info = render_fast_adjusted_preview(
                             out_file, preset_id=self.darktable_preset, scanner_profile=self.scanner_profile,
                             flip_horizontal=self.flip_horizontal, locked_dmin=self.locked_dmin_rgb,
+                            neutralize_highlights=self.neutralize_highlights,
+                            locked_recipe=self._active_locked_recipe(),
                             **self._grade_adjustments(),
                         )
                         self.last_preview_path = prev_info["preview_path"]
@@ -825,6 +839,8 @@ class FilmDeskEngine:
                 scanner_profile=self.scanner_profile,
                 flip_horizontal=self.flip_horizontal,
                 locked_dmin=self.locked_dmin_rgb if negative else None,
+                neutralize_highlights=self.neutralize_highlights,
+                locked_recipe=self._active_locked_recipe() if negative else None,
                 **self._grade_adjustments(),
             )
             self.last_xdr_png, self.last_xdr_avif = result['xdr_png'], result['xdr_avif']
@@ -861,6 +877,8 @@ class FilmDeskEngine:
                 result = render_fast_adjusted_preview(
                     target, preset_id=self.darktable_preset, scanner_profile=self.scanner_profile,
                     flip_horizontal=self.flip_horizontal, locked_dmin=self.locked_dmin_rgb,
+                    neutralize_highlights=self.neutralize_highlights,
+                    locked_recipe=self._active_locked_recipe(),
                     auto_crop=crop, **controls,
                 )
                 self.last_preview_path = result["preview_path"]
@@ -916,8 +934,44 @@ class FilmDeskEngine:
         self.publish()
         return {"ok": True, "flip_horizontal": self.flip_horizontal}
 
-    def lock_roll_dmin(self, source_path: str | None = None) -> dict[str, Any]:
-        """Lock film-base Dmin RGB for the entire roll from the active mosaic, latest check RAW, or explicit file."""
+    def _active_locked_recipe(self) -> dict[str, Any] | None:
+        return self.locked_roll_recipe if self.roll_lock_mode == "full" else None
+
+    def _compute_roll_lock_warning(self) -> str:
+        if self.roll_lock_mode == "off" or not self.roll_lock_exposure:
+            return ""
+        diffs: list[str] = []
+        locked_shutter = str(self.roll_lock_exposure.get("shutter") or "")
+        cur_shutter = str(self.meta.get("shutterspeed") or "")
+        if locked_shutter and cur_shutter and locked_shutter != cur_shutter:
+            diffs.append(f"快门 {locked_shutter} → {cur_shutter}")
+        locked_iso = str(self.roll_lock_exposure.get("iso") or "")
+        cur_iso = str(self.meta.get("iso") or "")
+        if locked_iso and cur_iso and locked_iso != cur_iso:
+            diffs.append(f"ISO {locked_iso} → {cur_iso}")
+        locked_flat = bool(self.roll_lock_exposure.get("flat_field_active", False))
+        cur_flat = bool(self.flat_field_path)
+        if locked_flat != cur_flat:
+            diffs.append(f"平场 {'开' if locked_flat else '关'} → {'开' if cur_flat else '关'}")
+        if not diffs:
+            return ""
+        return f"当前翻拍条件与锁卷基准不一致（{'；'.join(diffs)}），跨格片基与密度可能发生偏移。"
+
+    def set_neutralize_highlights(self, enabled: bool) -> dict[str, Any]:
+        self.neutralize_highlights = bool(enabled)
+        self.note = (
+            "已开启高光自动中和（默认中性白平衡策略）。"
+            if self.neutralize_highlights
+            else "已关闭高光自动中和，保留夕阳/暖光/雪景等真实环境色偏。"
+        )
+        self.publish()
+        return {"ok": True, "neutralize_highlights": self.neutralize_highlights}
+
+    def lock_roll_dmin(self, source_path: str | None = None, mode: str = "full") -> dict[str, Any]:
+        """Lock film-base Dmin or full density recipe for the entire roll."""
+        if mode not in ("dmin", "full"):
+            raise ValueError(f"不支持的锁卷模式：{mode}（可选：dmin / full）")
+
         target_path: Path | None = None
         source_label = ""
         if source_path:
@@ -934,36 +988,85 @@ class FilmDeskEngine:
                 target_path = checks[0]
                 source_label = f"原片 {target_path.name}"
 
+        capture_binding = {
+            "shutter": str(self.meta.get("shutterspeed") or ""),
+            "iso": str(self.meta.get("iso") or ""),
+            "flat_field_active": bool(self.flat_field_path),
+        }
+
         if target_path is None or not target_path.is_file():
             if self.last_dmin_rgb and len(self.last_dmin_rgb) == 3:
                 self.locked_dmin_rgb = [round(float(x), 5) for x in self.last_dmin_rgb]
                 self.locked_dmin_source = "当前组测算片基"
+                self.roll_lock_mode = "dmin"
+                self.locked_roll_recipe = None
+                self.roll_lock_exposure = capture_binding
                 self.publish()
                 return {
                     "ok": True,
+                    "roll_lock_mode": self.roll_lock_mode,
                     "locked_dmin_rgb": self.locked_dmin_rgb,
                     "locked_dmin_source": self.locked_dmin_source,
+                    "locked_roll_recipe": None,
                 }
             raise ValueError("当前没有可供采样片基的拼接母版或 RAW 原片，请先拍一张测光片头或完成拼接。")
+
+        if mode == "full" and target_path.suffix.lower() in (".tif", ".tiff"):
+            recipe = extract_roll_recipe(
+                target_path,
+                scanner_profile=self.scanner_profile,
+                preset_id=self.darktable_preset,
+                neutralize_highlights=self.neutralize_highlights,
+            )
+            recipe["capture_binding"] = capture_binding
+            self.locked_roll_recipe = recipe
+            self.roll_lock_mode = "full"
+            self.roll_lock_exposure = capture_binding
+            self.locked_dmin_rgb = [round(float(x), 5) for x in recipe["dmin"]]
+            self.locked_dmin_source = source_label
+            self.last_dmin_rgb = self.locked_dmin_rgb
+            self.note = f"已锁定整卷全套参数（片基/黑位/斜率/白点，基准：{source_label}），同卷跨格将零漂移一致出片。"
+            self.publish()
+            return {
+                "ok": True,
+                "roll_lock_mode": self.roll_lock_mode,
+                "locked_dmin_rgb": self.locked_dmin_rgb,
+                "locked_dmin_source": self.locked_dmin_source,
+                "locked_roll_recipe": self.locked_roll_recipe,
+            }
 
         dmin = estimate_dmin_from_file(target_path)
         self.locked_dmin_rgb = dmin
         self.locked_dmin_source = source_label
+        self.roll_lock_mode = "dmin"
+        self.locked_roll_recipe = None
+        self.roll_lock_exposure = capture_binding
         self.last_dmin_rgb = dmin
-        self.note = f"已锁定整卷片基 Dmin（{' / '.join(f'{v:.3f}' for v in dmin)}），后续同卷画格将自动沿用。"
+        self.note = f"已锁定整卷片基 Dmin（{' / '.join(f'{v:.3f}' for v in dmin)}），后续同卷画格将沿用同一片基。"
         self.publish()
         return {
             "ok": True,
+            "roll_lock_mode": self.roll_lock_mode,
             "locked_dmin_rgb": self.locked_dmin_rgb,
             "locked_dmin_source": self.locked_dmin_source,
+            "locked_roll_recipe": None,
         }
 
     def clear_roll_dmin(self) -> dict[str, Any]:
         self.locked_dmin_rgb = None
         self.locked_dmin_source = ""
-        self.note = "已解除整卷片基锁定，恢复逐格自动测算片基。"
+        self.roll_lock_mode = "off"
+        self.locked_roll_recipe = None
+        self.roll_lock_exposure = None
+        self.note = "已解除整卷锁定，恢复逐格自动测算。"
         self.publish()
-        return {"ok": True, "locked_dmin_rgb": None, "locked_dmin_source": ""}
+        return {
+            "ok": True,
+            "roll_lock_mode": "off",
+            "locked_dmin_rgb": None,
+            "locked_dmin_source": "",
+            "locked_roll_recipe": None,
+        }
 
     def grade_current_with_darktable(
         self,
@@ -1011,6 +1114,8 @@ class FilmDeskEngine:
                 scanner_profile=prof,
                 flip_horizontal=flip,
                 locked_dmin=self.locked_dmin_rgb,
+                neutralize_highlights=self.neutralize_highlights,
+                locked_recipe=self._active_locked_recipe(),
                 **self._grade_adjustments(),
             )
             self.last_graded_path = res["output"]

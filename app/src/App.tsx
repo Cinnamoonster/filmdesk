@@ -550,13 +550,14 @@ export default function App() {
                   setErrorBanner(err instanceof Error ? err.message : String(err));
                 }
               }}
-              onLockRollDmin={async () => {
+              onLockRollDmin={async (mode = "full") => {
                 setErrorBanner("");
                 try {
-                  const res = await clientRef.current?.lockRollDmin();
+                  const res = await clientRef.current?.lockRollDmin(undefined, mode);
                   if (res?.ok) {
+                    const tag = res.roll_lock_mode === "full" ? "全参数整卷锁定" : "片基 Dmin 锁定";
                     setToast({
-                      text: `已锁定整卷片基 Dmin（${res.locked_dmin_rgb.map((v) => v.toFixed(3)).join(" / ")}）`,
+                      text: `已启用${tag}（${res.locked_dmin_rgb.map((v) => v.toFixed(3)).join(" / ")}）`,
                     });
                   }
                 } catch (err) {
@@ -567,7 +568,15 @@ export default function App() {
                 setErrorBanner("");
                 try {
                   await clientRef.current?.clearRollDmin();
-                  setToast({ text: "已解除整卷片基锁定，恢复逐格自动测算。" });
+                  setToast({ text: "已解除整卷锁定，恢复逐格自动估算。" });
+                } catch (err) {
+                  setErrorBanner(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onToggleNeutralizeHighlights={async (enabled) => {
+                setErrorBanner("");
+                try {
+                  await clientRef.current?.setNeutralizeHighlights(enabled);
                 } catch (err) {
                   setErrorBanner(err instanceof Error ? err.message : String(err));
                 }

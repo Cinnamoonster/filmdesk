@@ -341,15 +341,18 @@ def test_hdr_process_decodes_all_brackets_and_single_tile(tmp_path, monkeypatch)
     (tmp_path / 'plan.json').write_text(json.dumps({'mm': 18, 'scan_mode': 'free'}))
     calls = []
     master = tmp_path / 'flat_field.npy'
-    np.save(master, np.ones((16, 16, 3), np.float32))
+    np.save(master, np.full((16, 16, 3), 1.25, np.float32))
     def decode(path, expected_size=None, flat_field=None):
-        assert flat_field is not None and flat_field.shape == (16, 16, 3)
+        # Flat-field MUST NOT be applied before HDR saturation detection / bracket fusion.
+        assert flat_field is None
         calls.append(path.name)
         return decoded[path.name]
     monkeypatch.setattr(hdr, 'decode_linear_frame', decode)
     result = hdr.process_hdr_stitch(tmp_path, notify=lambda _: None, flat_field_path=master)
     assert set(calls) == set(decoded) and len(calls) == 4
-    assert tif.imread(result['hdr_mosaic']).dtype == np.float32
+    mosaic_arr = tif.imread(result['hdr_mosaic'])
+    assert mosaic_arr.dtype == np.float32
+    assert float(mosaic_arr[mosaic_arr > 0].mean()) > float(base[:480, :850].mean()) * 1.15
     assert Path(result['xdr_png']).is_file()
     assert Path(result['hdr_mosaic']).name == 'mosaic_hdr_linear.tif'
 

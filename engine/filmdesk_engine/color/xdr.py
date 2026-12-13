@@ -221,6 +221,8 @@ def export_xdr_pq_png(
     warmth: float = 0.0,
     tint: float = 0.0,
     auto_crop: bool = False,
+    neutralize_highlights: bool = True,
+    locked_recipe: dict | None = None,
 ) -> dict:
     """Render HDR using shared Beer-Lambert density-domain unmixing, core paper-white anchor, and smooth highlight shoulder.
 
@@ -278,24 +280,38 @@ def export_xdr_pq_png(
             scanner_profile=scanner_profile,
             preset_cfg=preset_cfg,
             locked_dmin=locked_dmin,
+            neutralize_highlights=neutralize_highlights,
+            locked_recipe=locked_recipe,
         )
         dmin_tiff = dens_params["dmin"]
         mask_sub = dens_params["mask_sub"]
 
-        sh, sw = sample.shape[:2]
-        y0, y1 = int(sh * 0.15), max(int(sh * 0.15) + 1, int(sh * 0.85))
-        x0, x1 = int(sw * 0.15), max(int(sw * 0.15) + 1, int(sw * 0.85))
-        core_sample = sample[y0:y1, x0:x1]
-        core_valid = valid[y0:y1, x0:x1]
-        if int(core_valid.sum()) < 64:
-            core_sample = sample
-            core_valid = valid
-        # Measure paper white before adjustments, otherwise anchoring cancels exposure.
-        sample_lin_pos = invert_linear_strip(core_sample, dens_params, unbounded_hdr=True)
-        sample_2020 = np.maximum(sample_lin_pos @ _SRGB_TO_2020.T, 0.0)
-        core_luma = (sample_2020 @ _LUMA_2020)[core_valid]
-        # Anchor 92nd-percentile core photo highlight to paper_white_nits (203 nits)
-        anchor = max(float(np.percentile(core_luma, 92)), 1e-8)
+        locked_anchor = None
+        if isinstance(locked_recipe, dict) and locked_recipe.get("xdr_anchor") is not None:
+            try:
+                cand = float(locked_recipe["xdr_anchor"])
+                if np.isfinite(cand) and cand > 1e-8:
+                    locked_anchor = cand
+            except (TypeError, ValueError):
+                locked_anchor = None
+
+        if locked_anchor is not None:
+            anchor = locked_anchor
+        else:
+            sh, sw = sample.shape[:2]
+            y0, y1 = int(sh * 0.15), max(int(sh * 0.15) + 1, int(sh * 0.85))
+            x0, x1 = int(sw * 0.15), max(int(sw * 0.15) + 1, int(sw * 0.85))
+            core_sample = sample[y0:y1, x0:x1]
+            core_valid = valid[y0:y1, x0:x1]
+            if int(core_valid.sum()) < 64:
+                core_sample = sample
+                core_valid = valid
+            # Measure paper white before adjustments, otherwise anchoring cancels exposure.
+            sample_lin_pos = invert_linear_strip(core_sample, dens_params, unbounded_hdr=True)
+            sample_2020 = np.maximum(sample_lin_pos @ _SRGB_TO_2020.T, 0.0)
+            core_luma = (sample_2020 @ _LUMA_2020)[core_valid]
+            # Anchor 92nd-percentile core photo highlight to paper_white_nits (203 nits)
+            anchor = max(float(np.percentile(core_luma, 92)), 1e-8)
 
     full_h, full_w = img.shape[:2]
     crop_mask = mask_sub if mask_sub is not None else non_empty

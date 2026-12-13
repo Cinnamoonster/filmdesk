@@ -229,6 +229,10 @@ export interface EnginePacket {
   auto_crop?: boolean;
   locked_dmin_rgb?: number[] | null;
   locked_dmin_source?: string;
+  roll_lock_mode?: "off" | "dmin" | "full";
+  locked_roll_recipe?: Record<string, unknown> | null;
+  roll_lock_warning?: string;
+  neutralize_highlights?: boolean;
   auto_grade_darktable?: boolean;
   auto_open_darktable?: boolean;
   defer_raw?: boolean;

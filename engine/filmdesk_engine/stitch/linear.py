@@ -69,6 +69,19 @@ def load_flat_field(path: str | Path | None) -> np.ndarray | None:
     return None
 
 
+def apply_flat_field_float(img: np.ndarray, flat_field: np.ndarray | None) -> np.ndarray:
+    """Apply float32 flat-field gain in radiance space without uint16 saturation clipping."""
+    arr = img.astype(np.float32, copy=False)
+    if flat_field is None:
+        return arr
+    h, w = arr.shape[:2]
+    gain = flat_field
+    if gain.shape[:2] != (h, w):
+        gain = cv.resize(gain, (w, h), interpolation=cv.INTER_LINEAR)
+    out = np.maximum(arr * gain.astype(np.float32, copy=False), 0.0)
+    return out.astype(np.float32, copy=False)
+
+
 def decode_linear_frame(
     path: Path,
     expected_size: tuple[int, int] | None = None,

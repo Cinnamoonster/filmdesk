@@ -269,20 +269,38 @@ export class FilmDeskClient {
     });
   }
 
-  async lockRollDmin(sourcePath?: string): Promise<{
+  async lockRollDmin(
+    sourcePath?: string,
+    mode: "dmin" | "full" = "full"
+  ): Promise<{
     ok: boolean;
+    roll_lock_mode?: "off" | "dmin" | "full";
     locked_dmin_rgb: number[];
     locked_dmin_source: string;
+    locked_roll_recipe?: Record<string, unknown> | null;
   }> {
     return this.request("/api/color/lock-dmin", {
       method: "POST",
-      body: JSON.stringify({ source_path: sourcePath || undefined }),
+      body: JSON.stringify({ source_path: sourcePath || undefined, mode }),
     });
   }
 
-  async clearRollDmin(): Promise<{ ok: boolean; locked_dmin_rgb: null; locked_dmin_source: string }> {
+  async clearRollDmin(): Promise<{
+    ok: boolean;
+    roll_lock_mode?: "off";
+    locked_dmin_rgb: null;
+    locked_dmin_source: string;
+    locked_roll_recipe?: null;
+  }> {
     return this.request("/api/color/clear-dmin", {
       method: "POST",
+    });
+  }
+
+  async setNeutralizeHighlights(enabled: boolean): Promise<{ ok: boolean; neutralize_highlights: boolean }> {
+    return this.request("/api/color/neutralize-highlights", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
     });
   }
 

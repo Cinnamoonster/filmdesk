@@ -14,16 +14,20 @@ import tifffile as tif
 from ..color.xdr import _validate_luminance, export_xdr_pq_png
 from ..config import SUPPORTED_RAW_EXTS
 from ..session import make_stamp, write_tile_configuration
-from .linear import decode_linear_frame, load_flat_field
+from .linear import apply_flat_field_float, decode_linear_frame, load_flat_field
 from .mosaic import stitch_tiff_folder
 
 
-def merge_bracket_linear(frames: list[tuple[np.ndarray, float]]) -> np.ndarray:
+def merge_bracket_linear(
+    frames: list[tuple[np.ndarray, float]],
+    flat_field: np.ndarray | None = None,
+) -> np.ndarray:
     """Fuse uint16 linear sensor RGB at the first frame's exposure (the 0-EV base).
 
-    Weights are per channel: reject black noise, smoothly reject saturation, and
-    favor longer usable exposures. No clipping of recovered radiance to 1.0.
-    The camera and film must remain stationary throughout the bracket.
+    Weights are per channel on the raw sensor values (BEFORE flat-field gain):
+    reject black noise, smoothly reject saturation, and favor longer usable
+    exposures. Optional float32 flat-field gain is multiplied AFTER fusion so
+    gains < 1.0 can never disguise saturated highlights as valid linear pixels.
     """
     if not frames:
         raise ValueError("HDR 融合至少需要一帧。")
@@ -57,6 +61,8 @@ def merge_bracket_linear(frames: list[tuple[np.ndarray, float]]) -> np.ndarray:
     result = np.divide(numerator, denominator, out=fallback, where=denominator > 0)
     long_value = frames[longest][0].astype(np.float32) / 65535.0 / float(ratios[longest])
     result[all_dark] = long_value[all_dark]
+    if flat_field is not None:
+        result = apply_flat_field_float(result, flat_field)
     if not np.isfinite(result).all():
         raise ValueError("HDR 辐射值超出 float32 范围。")
     return np.maximum(result, 0).astype(np.float32, copy=False)
@@ -75,6 +81,8 @@ def process_hdr_stitch(
     warmth: float = 0.0,
     tint: float = 0.0,
     auto_crop: bool = False,
+    neutralize_highlights: bool = True,
+    locked_recipe: dict | None = None,
 ) -> dict[str, str]:
     """Decode every bracket, fuse native float32 tiles, stitch, and render HDR PNG."""
     _validate_luminance(float(peak_nits))
@@ -121,7 +129,7 @@ def process_hdr_stitch(
         frames = []
         for n, (path, sec) in enumerate(group, 1):
             notify(f'HDR 格 {idx}/{len(groups)} · 线性解码 {n}/{len(group)}：{path.name}')
-            pic = decode_linear_frame(path, expected_size=size, flat_field=flat)
+            pic = decode_linear_frame(path, expected_size=size)
             if size is None:
                 h, w = pic.shape[:2]
                 size = (w, h)
@@ -129,7 +137,10 @@ def process_hdr_stitch(
                 if shutil.disk_usage(out).free < need:
                     raise OSError("磁盘空间不足以保存 float32 HDR 图块。")
             frames.append((pic, sec))
-        tile = merge_bracket_linear(frames) if len(frames) > 1 else frames[0][0].astype(np.float32) / 65535.0
+        if len(frames) > 1:
+            tile = merge_bracket_linear(frames, flat_field=flat)
+        else:
+            tile = apply_flat_field_float(frames[0][0].astype(np.float32) / 65535.0, flat)
         temp = out / f'tile_{idx:03d}.part'
         tif.imwrite(temp, tile, dtype='<f4', byteorder='<', photometric='rgb',
                     planarconfig='contig', compression=None, metadata=None)
@@ -149,6 +160,8 @@ def process_hdr_stitch(
         flip_horizontal=flip_horizontal,
         locked_dmin=locked_dmin,
         exposure_ev=exposure_ev, warmth=warmth, tint=tint, auto_crop=auto_crop,
+        neutralize_highlights=neutralize_highlights,
+        locked_recipe=locked_recipe,
     )
     if exported.get('avif_error'):
         notify(f"PNG 已完成；可选 AVIF 失败：{exported['avif_error']}")

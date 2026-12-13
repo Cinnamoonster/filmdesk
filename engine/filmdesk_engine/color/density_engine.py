@@ -17,6 +17,7 @@ crosstalk is eliminated cleanly and full 60+ MP 16-bit deliverables export in ~2
 """
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -30,10 +31,12 @@ import tifffile as tif
 
 from .xdr import (
     _LUMA_709,
+    _LUMA_2020,
     _OKLAB_M1,
     _OKLAB_M1_INV,
     _OKLAB_M2,
     _OKLAB_M2_INV,
+    _SRGB_TO_2020,
     _detect_holder_border_mask,
 )
 
@@ -275,6 +278,55 @@ def compute_auto_crop_box(
     return x0, y0, x1, y1
 
 
+def _parse_locked_recipe(locked_recipe: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Validate and normalize a full-parameter roll-lock recipe."""
+    if not isinstance(locked_recipe, dict):
+        return None
+    dmin = locked_recipe.get("dmin")
+    d_floor = locked_recipe.get("d_floor")
+    slope = locked_recipe.get("slope")
+    d_white = locked_recipe.get("d_white")
+    if (
+        not isinstance(dmin, (list, tuple)) or len(dmin) != 3
+        or not isinstance(d_floor, (list, tuple)) or len(d_floor) != 3
+        or not isinstance(slope, (list, tuple)) or len(slope) != 3
+        or d_white is None
+    ):
+        return None
+    try:
+        dmin_f = [float(x) for x in dmin]
+        d_floor_f = [float(x) for x in d_floor]
+        slope_f = [float(x) for x in slope]
+        d_white_f = float(d_white)
+    except (TypeError, ValueError):
+        return None
+    if not (
+        all(np.isfinite(x) and x > 1e-5 for x in dmin_f)
+        and all(np.isfinite(x) and x >= 0.0 for x in d_floor_f)
+        and all(np.isfinite(x) and x > 1e-3 for x in slope_f)
+        and np.isfinite(d_white_f) and d_white_f >= 0.05
+    ):
+        return None
+    return {
+        "dmin": dmin_f,
+        "d_floor": d_floor_f,
+        "slope": slope_f,
+        "d_white": d_white_f,
+    }
+
+
+def _recipe_cache_key(locked_recipe: dict[str, Any] | None) -> tuple | None:
+    parsed = _parse_locked_recipe(locked_recipe)
+    if parsed is None:
+        return None
+    return (
+        tuple(parsed["dmin"]),
+        tuple(parsed["d_floor"]),
+        tuple(parsed["slope"]),
+        parsed["d_white"],
+    )
+
+
 def analyze_density_params(
     sub: np.ndarray,
     *,
@@ -284,8 +336,10 @@ def analyze_density_params(
     exposure_ev: float = 0.0,
     warmth: float = 0.0,
     tint: float = 0.0,
+    neutralize_highlights: bool = True,
+    locked_recipe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Analyze a linear float32 subsample and compute Beer-Lambert density-domain inversion parameters."""
+    """Analyze a linear float32 subsample and compute density-domain inversion parameters."""
     if scanner_profile not in SCANNER_PROFILES:
         raise ValueError(f"不支持的扫描仪色彩内核：{scanner_profile}（可选：{', '.join(SCANNER_PROFILES)}）")
     prof = SCANNER_PROFILES[scanner_profile]
@@ -306,17 +360,6 @@ def analyze_density_params(
     if int(film_mask.sum()) < 64:
         film_mask = valid
 
-    if locked_dmin is not None and len(locked_dmin) == 3 and all(float(x) > 1e-5 for x in locked_dmin):
-        dmin = np.clip(np.asarray(locked_dmin, dtype=np.float32), 1e-4, 64.0)
-        dmin_locked = True
-    else:
-        dmin = np.clip(
-            np.array([float(np.percentile(sub[:, :, c][film_mask], 98.5)) for c in range(3)], dtype=np.float32),
-            1e-4,
-            64.0,
-        )
-        dmin_locked = False
-
     core_box = np.zeros((sh, sw), dtype=bool)
     cy0, cy1 = int(sh * 0.15), max(int(sh * 0.15) + 1, int(sh * 0.85))
     cx0, cx1 = int(sw * 0.15), max(int(sw * 0.15) + 1, int(sw * 0.85))
@@ -325,40 +368,64 @@ def analyze_density_params(
     if int(core_mask.sum()) < 64:
         core_mask = film_mask
 
-    dens = np.maximum(0.0, -np.log10(np.clip(sub / dmin[None, None, :], 1e-5, 2.0)))
-    core_d = dens[core_mask]
-
-    # Co-located highlight & per-channel shadow floor measurement inside core_mask
-    luma_d = core_d @ np.array([0.25, 0.55, 0.20], dtype=np.float32)
-    hi_lo, hi_hi = np.percentile(luma_d, [86.0, 99.0])
-    hi_band = core_d[(luma_d >= hi_lo) & (luma_d <= hi_hi)]
-    if len(hi_band) >= 24:
-        d_hi = np.maximum(np.median(hi_band, axis=0).astype(np.float32), 0.12)
-    else:
-        d_hi = np.maximum(np.percentile(core_d, 96.0, axis=0).astype(np.float32), 0.12)
-
-    d_lo = np.maximum(np.percentile(core_d, 1.5, axis=0).astype(np.float32), 0.0)
-    fog_sub = float(prof["fog_sub"])
-    if preset_cfg is not None:
-        fog_sub = float(np.clip(fog_sub * (float(preset_cfg.get("fog_sub", 0.62)) / 0.62), 0.40, 0.80))
-
-    d_floor = np.where(d_lo > 0.015, d_lo * fog_sub, 0.0).astype(np.float32)
-    spans = np.maximum(d_hi - d_floor, 0.12)
-    raw_slope = float(np.mean(spans)) / spans
-    raw_slope /= float(np.mean(raw_slope))
-
     is_bw = bool(preset_cfg is not None and int(preset_cfg.get("film_stock", 1)) == 0)
-    if is_bw:
-        slope = np.ones(3, dtype=np.float32)
-    else:
-        hi_neut = float(prof["hi_neutralize"])
-        slope = np.clip(1.0 + hi_neut * (raw_slope - 1.0), 0.72, 1.38).astype(np.float32)
-        slope /= float(np.mean(slope))
+    parsed_recipe = _parse_locked_recipe(locked_recipe)
 
-    scaled_core = np.maximum(0.0, (core_d - d_floor[None, :]) * slope[None, :])
-    d_white = max(float(np.percentile(scaled_core, 98.8)), 0.20)
-    if preset_cfg is not None:
-        d_white *= float(preset_cfg.get("dmax_mult", 1.0))
+    if parsed_recipe is not None:
+        # Full-parameter roll lock: zero per-frame re-estimation of dmin/d_floor/slope/d_white.
+        dmin = np.clip(np.asarray(parsed_recipe["dmin"], dtype=np.float32), 1e-4, 64.0)
+        d_floor = np.maximum(np.asarray(parsed_recipe["d_floor"], dtype=np.float32), 0.0)
+        slope = np.maximum(np.asarray(parsed_recipe["slope"], dtype=np.float32), 1e-3)
+        d_white = max(float(parsed_recipe["d_white"]), 0.15)
+        dmin_locked = True
+        roll_lock_mode = "full"
+    else:
+        if locked_dmin is not None and len(locked_dmin) == 3 and all(float(x) > 1e-5 for x in locked_dmin):
+            dmin = np.clip(np.asarray(locked_dmin, dtype=np.float32), 1e-4, 64.0)
+            dmin_locked = True
+            roll_lock_mode = "dmin"
+        else:
+            dmin = np.clip(
+                np.array([float(np.percentile(sub[:, :, c][film_mask], 98.5)) for c in range(3)], dtype=np.float32),
+                1e-4,
+                64.0,
+            )
+            dmin_locked = False
+            roll_lock_mode = "off"
+
+        dens = np.maximum(0.0, -np.log10(np.clip(sub / dmin[None, None, :], 1e-5, 2.0)))
+        core_d = dens[core_mask]
+
+        # Co-located highlight & per-channel shadow floor measurement inside core_mask
+        luma_d = core_d @ np.array([0.25, 0.55, 0.20], dtype=np.float32)
+        hi_lo, hi_hi = np.percentile(luma_d, [86.0, 99.0])
+        hi_band = core_d[(luma_d >= hi_lo) & (luma_d <= hi_hi)]
+        if len(hi_band) >= 24:
+            d_hi = np.maximum(np.median(hi_band, axis=0).astype(np.float32), 0.12)
+        else:
+            d_hi = np.maximum(np.percentile(core_d, 96.0, axis=0).astype(np.float32), 0.12)
+
+        d_lo = np.maximum(np.percentile(core_d, 1.5, axis=0).astype(np.float32), 0.0)
+        fog_sub = float(prof["fog_sub"])
+        if preset_cfg is not None:
+            fog_sub = float(np.clip(fog_sub * (float(preset_cfg.get("fog_sub", 0.62)) / 0.62), 0.40, 0.80))
+
+        d_floor = np.where(d_lo > 0.015, d_lo * fog_sub, 0.0).astype(np.float32)
+        spans = np.maximum(d_hi - d_floor, 0.12)
+        raw_slope = float(np.mean(spans)) / spans
+        raw_slope /= float(np.mean(raw_slope))
+
+        if is_bw or not neutralize_highlights:
+            slope = np.ones(3, dtype=np.float32)
+        else:
+            hi_neut = float(prof["hi_neutralize"])
+            slope = np.clip(1.0 + hi_neut * (raw_slope - 1.0), 0.72, 1.38).astype(np.float32)
+            slope /= float(np.mean(slope))
+
+        scaled_core = np.maximum(0.0, (core_d - d_floor[None, :]) * slope[None, :])
+        d_white = max(float(np.percentile(scaled_core, 98.8)), 0.20)
+        if preset_cfg is not None:
+            d_white *= float(preset_cfg.get("dmax_mult", 1.0))
 
     gamma = float(prof["gamma"])
     if preset_cfg is not None:
@@ -388,6 +455,8 @@ def analyze_density_params(
         "scanner_label": prof["label"],
         "dmin": dmin,
         "dmin_locked": dmin_locked,
+        "roll_lock_mode": roll_lock_mode,
+        "neutralize_highlights": bool(neutralize_highlights),
         "d_floor": d_floor,
         "slope": slope,
         "d_white": float(d_white),
@@ -475,9 +544,73 @@ def invert_linear_strip(
     return lin.astype(np.float32, copy=False)
 
 
+def extract_roll_recipe(
+    mosaic_tif: str | Path,
+    *,
+    scanner_profile: str = "noritsu_hs1800",
+    preset_id: str = "auto_color",
+    neutralize_highlights: bool = True,
+    locked_dmin: list[float] | tuple[float, float, float] | None = None,
+) -> dict[str, Any]:
+    """Extract a complete, serializable roll-lock parameter recipe from a reference linear mosaic."""
+    from .darktable import FILM_STOCK_PRESETS, _read_linear_subsample
+
+    if preset_id not in FILM_STOCK_PRESETS:
+        raise ValueError(f"不支持的胶卷预设：{preset_id}")
+    src = Path(mosaic_tif).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"找不到拼接文件：{src}")
+
+    sub, _, _ = _read_linear_subsample(src, max_width=1600)
+    params = analyze_density_params(
+        sub,
+        scanner_profile=scanner_profile,
+        preset_cfg=FILM_STOCK_PRESETS[preset_id],
+        locked_dmin=locked_dmin,
+        neutralize_highlights=neutralize_highlights,
+    )
+
+    sh, sw = sub.shape[:2]
+    sample_peak = float(sub.max()) if sub.size else 1.0
+    hi_cap = 0.96 if sample_peak <= 1.05 else sample_peak * 0.96
+    non_empty = sub.max(axis=-1) > 1e-5
+    valid = non_empty & (sub.max(axis=-1) <= hi_cap)
+    if not valid.any() and non_empty.any():
+        valid = non_empty
+    y0, y1 = int(sh * 0.15), max(int(sh * 0.15) + 1, int(sh * 0.85))
+    x0, x1 = int(sw * 0.15), max(int(sw * 0.15) + 1, int(sw * 0.85))
+    core_sample = sub[y0:y1, x0:x1]
+    core_valid = valid[y0:y1, x0:x1]
+    if int(core_valid.sum()) < 64:
+        core_sample = sub
+        core_valid = valid
+    sample_lin_pos = invert_linear_strip(core_sample, params, unbounded_hdr=True)
+    sample_2020 = np.maximum(sample_lin_pos @ _SRGB_TO_2020.T, 0.0)
+    core_luma = (sample_2020 @ _LUMA_2020)[core_valid]
+    xdr_anchor = max(float(np.percentile(core_luma, 92)), 1e-8)
+
+    return {
+        "dmin": [round(float(x), 6) for x in params["dmin"].tolist()],
+        "d_floor": [round(float(x), 6) for x in params["d_floor"].tolist()],
+        "slope": [round(float(x), 6) for x in params["slope"].tolist()],
+        "d_white": round(float(params["d_white"]), 6),
+        "xdr_anchor": round(float(xdr_anchor), 6),
+        "scanner_profile": scanner_profile,
+        "preset_id": preset_id,
+        "neutralize_highlights": bool(neutralize_highlights),
+        "source": str(src),
+    }
+
+
 @lru_cache(maxsize=1)
 def _preview_base(
-    src: Path, mtime_ns: int, preset_id: str, scanner_profile: str, locked_dmin: tuple | None,
+    src: Path,
+    mtime_ns: int,
+    preset_id: str,
+    scanner_profile: str,
+    locked_dmin: tuple | None,
+    neutralize_highlights: bool = True,
+    locked_recipe_key: tuple | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[float]]:
     """Reuse only the last neutral inversion. Source mtime invalidates a re-stitched mosaic."""
     from .darktable import FILM_STOCK_PRESETS, _read_linear_subsample
@@ -488,9 +621,21 @@ def _preview_base(
     h, w = sub.shape[:2]
     # Keep every pixel for the rendered image. Percentiles need far fewer samples.
     step = 2 if max(h, w) > 1000 else 1
+    locked_recipe_dict = None
+    if locked_recipe_key is not None:
+        locked_recipe_dict = {
+            "dmin": list(locked_recipe_key[0]),
+            "d_floor": list(locked_recipe_key[1]),
+            "slope": list(locked_recipe_key[2]),
+            "d_white": float(locked_recipe_key[3]),
+        }
     params = analyze_density_params(
-        sub[::step, ::step], scanner_profile=scanner_profile, preset_cfg=FILM_STOCK_PRESETS[preset_id],
+        sub[::step, ::step],
+        scanner_profile=scanner_profile,
+        preset_cfg=FILM_STOCK_PRESETS[preset_id],
         locked_dmin=locked_dmin,
+        neutralize_highlights=neutralize_highlights,
+        locked_recipe=locked_recipe_dict,
     )
     mask = cv.resize(params["mask_sub"], (w, h), interpolation=cv.INTER_LINEAR)
     if h * w < 500_000:
@@ -520,12 +665,20 @@ def render_fast_adjusted_preview(
     warmth: float = 0.0,
     tint: float = 0.0,
     auto_crop: bool = False,
+    neutralize_highlights: bool = True,
+    locked_recipe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Render a live positive JPEG without touching full-resolution deliverables."""
     src = Path(mosaic_tif).expanduser().resolve()
     controls = clamp_adjustments(exposure_ev, warmth, tint)
     base, mask, dmin = _preview_base(
-        src, src.stat().st_mtime_ns, preset_id, scanner_profile, tuple(locked_dmin) if locked_dmin else None,
+        src,
+        src.stat().st_mtime_ns,
+        preset_id,
+        scanner_profile,
+        tuple(locked_dmin) if locked_dmin else None,
+        bool(neutralize_highlights),
+        _recipe_cache_key(locked_recipe),
     )
     h, w = mask.shape
     box = compute_auto_crop_box(mask, w, h) if auto_crop else None
@@ -556,8 +709,10 @@ def grade_with_density_engine(
     warmth: float = 0.0,
     tint: float = 0.0,
     auto_crop: bool = False,
+    neutralize_highlights: bool = True,
+    locked_recipe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Strip-streamed 16-bit TIFF or 95% JPEG export using our physical Beer-Lambert density engine."""
+    """Strip-streamed 16-bit TIFF or 95% JPEG export using our density-domain engine."""
     from .darktable import FILM_STOCK_PRESETS, _read_linear_subsample, _write_preview_from_graded_tiff
 
     if preset_id not in FILM_STOCK_PRESETS:
@@ -579,7 +734,11 @@ def grade_with_density_engine(
         scanner_profile=scanner_profile,
         preset_cfg=preset,
         locked_dmin=locked_dmin,
-        exposure_ev=exposure_ev, warmth=warmth, tint=tint,
+        exposure_ev=exposure_ev,
+        warmth=warmth,
+        tint=tint,
+        neutralize_highlights=neutralize_highlights,
+        locked_recipe=locked_recipe,
     )
 
     if output_path:
@@ -644,6 +803,48 @@ def grade_with_density_engine(
         else:
             cv.imwrite(str(preview_path), out_arr, [cv.IMWRITE_JPEG_QUALITY, 92])
 
+    recipe_path = dst.with_name(f"{dst.stem}_recipe.json")
+    recipe_payload = {
+        "schema_version": 1,
+        "engine": "density",
+        "source": str(src),
+        "output": str(dst),
+        "output_format": fmt,
+        "scanner_profile": scanner_profile,
+        "preset_id": preset_id,
+        "roll_lock_mode": params["roll_lock_mode"],
+        "neutralize_highlights": bool(neutralize_highlights),
+        "flip_horizontal": bool(flip_horizontal),
+        "auto_crop": bool(auto_crop),
+        "crop_box": list(box) if box is not None else None,
+        "exposure_ev": float(params["exposure_ev"]),
+        "warmth": float(params["warmth"]),
+        "tint": float(params["tint"]),
+        "dmin": [round(float(x), 6) for x in params["dmin"].tolist()],
+        "d_floor": [round(float(x), 6) for x in params["d_floor"].tolist()],
+        "slope": [round(float(x), 6) for x in params["slope"].tolist()],
+        "d_white": round(float(params["d_white"]), 6),
+        "gamma": round(float(params["gamma"]), 6),
+        "shoulder": round(float(params["shoulder"]), 6),
+        "toe": round(float(params["toe"]), 6),
+        "sat_mult": round(float(params["sat_mult"]), 6),
+        "chroma_denoise": round(float(params["chroma_denoise"]), 6),
+        "density_matrix": [[round(float(v), 6) for v in row] for row in params["density_matrix"].tolist()],
+        "wb_high_bias": [round(float(x), 6) for x in params["wb_high_bias"].tolist()],
+        "wb_low_bias": [round(float(x), 6) for x in params["wb_low_bias"].tolist()],
+        "is_bw": bool(params["is_bw"]),
+    }
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", prefix=".recipe-", suffix=".json", dir=dst.parent, delete=False,
+    ) as rf:
+        tmp_recipe = Path(rf.name)
+        json.dump(recipe_payload, rf, ensure_ascii=False, indent=2)
+    try:
+        os.replace(tmp_recipe, recipe_path)
+    finally:
+        if tmp_recipe.exists():
+            tmp_recipe.unlink(missing_ok=True)
+
     return {
         "ok": True,
         "engine": "density",
@@ -653,9 +854,12 @@ def grade_with_density_engine(
         "preset_label": preset["label"],
         "output": str(dst),
         "preview_path": str(preview_path),
+        "recipe_path": str(recipe_path),
         "xmp_path": "",
         "dmin_rgb": [round(float(x), 4) for x in params["dmin"].tolist()],
         "dmin_locked": bool(params["dmin_locked"]),
+        "roll_lock_mode": params["roll_lock_mode"],
+        "neutralize_highlights": bool(neutralize_highlights),
         "flip_horizontal": bool(flip_horizontal),
         "d_max": round(float(params["d_white"]), 4),
     }
