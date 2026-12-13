@@ -8,6 +8,7 @@ import queue
 import shutil
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ from .color.calibration import (
     format_calibration_report_md,
     load_calibration_profile,
     profile_sha256,
+    resolve_calibration_dmin,
     sample_colorchecker_patches,
     sample_film_base_roi,
     save_calibration_profile,
@@ -123,6 +125,8 @@ class FilmDeskEngine:
         self.workspace: Path = (workspace or default_workspace_dir()).expanduser().resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
 
+        self._flat_field_hash_cache: tuple[str, int, int, int, int, str, bool] | None = None
+        self._calib_file_cache: tuple[str, int, int, int, int, str, dict[str, Any] | None, str] | None = None
         self._detect_flat_field()
         self.tolerance_preset = "comfort"
         self.thresholds = VisionThresholds()
@@ -163,6 +167,9 @@ class FilmDeskEngine:
         self.calibration_profile_path: str = ""
         self.calibration_profile_sha256: str = ""
         self.calibration_profile_summary: dict[str, Any] | None = None
+        self.calibration_profile_warning: str = ""
+        self.preview_stale: bool = False
+        self.locked_dmin_capture_meta: dict[str, Any] | None = None
         self.auto_grade_darktable: bool = True
         self.auto_open_darktable: bool = False
         self.defer_raw: bool = True
@@ -438,7 +445,7 @@ class FilmDeskEngine:
             "session_name": self.session_name,
             "where": str(self.out or self.workspace),
             "workspace": str(self.workspace),
-            "flat_field_active": bool(self.flat_field_path),
+            "flat_field_active": self._flat_field_is_valid(),
             "flat_field_path": self.flat_field_path,
             "fps": round(self.fps, 1),
             "model": self.meta,
@@ -453,6 +460,7 @@ class FilmDeskEngine:
             "last_xdr_png": self.last_xdr_png,
             "last_xdr_avif": self.last_xdr_avif,
             "last_preview": self.last_preview_path,
+            "preview_stale": self.preview_stale,
             "last_graded": self.last_graded_path,
             "last_dmin_rgb": self.last_dmin_rgb,
             "darktable_preset": self.darktable_preset,
@@ -461,6 +469,7 @@ class FilmDeskEngine:
             **self._grade_adjustments(),
             "locked_dmin_rgb": self.locked_dmin_rgb,
             "locked_dmin_source": self.locked_dmin_source,
+            "locked_dmin_capture_meta": self.locked_dmin_capture_meta,
             "roll_lock_mode": self.roll_lock_mode,
             "locked_roll_recipe": self.locked_roll_recipe,
             "roll_lock_exposure": self.roll_lock_exposure,
@@ -475,6 +484,8 @@ class FilmDeskEngine:
             "calibration_profile_path": self.calibration_profile_path,
             "calibration_profile_sha256": self.calibration_profile_sha256,
             "calibration_profile_summary": self.calibration_profile_summary,
+            "calibration_profile_warning": self._current_calibration_warning(),
+            "calibration_dmin_status": self._current_calibration_dmin_status(),
             "auto_grade_darktable": self.auto_grade_darktable,
             "auto_open_darktable": self.auto_open_darktable,
             "defer_raw": self.defer_raw,
@@ -752,6 +763,8 @@ class FilmDeskEngine:
                     self._sync_pending_raws_blocking(folder, on_progress)
 
                 if kind == "hdr_stitch":
+                    prior_mat_hdr, prior_meta_hdr = self._active_spectral_prior_matrix()
+                    export_pq = not bool(self.calibration_profile_path)
                     result = process_hdr_stitch(
                         folder,
                         notify=on_progress,
@@ -760,9 +773,13 @@ class FilmDeskEngine:
                         scanner_profile=self.scanner_profile,
                         flip_horizontal=self.flip_horizontal,
                         locked_dmin=self.locked_dmin_rgb,
-                        flat_field_path=self.flat_field_path,
+                        flat_field_path=self.flat_field_path if self._flat_field_is_valid() else None,
                         neutralize_highlights=self.neutralize_highlights,
                         locked_recipe=self._active_locked_recipe(),
+                        export_pq=export_pq,
+                        spectral_prior_matrix=prior_mat_hdr if export_pq else None,
+                        spectral_prior_meta=prior_meta_hdr if export_pq else None,
+                        capture_binding=self._current_capture_binding(folder),
                         **self._grade_adjustments(),
                     )
                     self.last_hdr_mosaic = result['hdr_mosaic']
@@ -771,11 +788,15 @@ class FilmDeskEngine:
                     self.last_xdr_avif = result['xdr_avif']
                     out_file = Path(result['hdr_mosaic'])
                     if not out_file.is_file():
-                        self.note = self.stitch_progress = "32-bit HDR 拼接及 Rec.2020 PQ 输出完成。"
+                        self.note = self.stitch_progress = "32-bit HDR 拼接完成。"
                         return
                     rel = out_file.relative_to(folder) if folder in out_file.parents else Path(out_file.name)
                 elif kind == "linear":
-                    out_file = process_linear_stitch(folder, notify=on_progress, flat_field_path=self.flat_field_path)
+                    out_file = process_linear_stitch(
+                        folder,
+                        notify=on_progress,
+                        flat_field_path=self.flat_field_path if self._flat_field_is_valid() else None,
+                    )
                     rel = out_file.relative_to(folder)
                     self.last_mosaic_path = str(out_file)
                     self.active_mosaic_path = str(out_file)
@@ -806,10 +827,12 @@ class FilmDeskEngine:
                             calibration_profile=self.calibration_profile_path or None,
                             spectral_prior_matrix=prior_mat,
                             spectral_prior_meta=prior_meta,
+                            capture_binding=self._current_capture_binding(out_file),
                             **self._grade_adjustments(),
                         )
                         self.last_graded_path = grade_res["output"]
                         self.last_preview_path = grade_res["preview_path"]
+                        self.preview_stale = False
                         self.last_dmin_rgb = grade_res["dmin_rgb"]
                         graded_ok = True
                         self.stitch_progress = f"已完成：{rel} · {scanner_label}（{preset_label}）16-bit 去色罩成片已就绪"
@@ -890,6 +913,7 @@ class FilmDeskEngine:
         finally:
             self.operation_lock.release()
         try:
+            prior_mat, prior_meta = self._active_spectral_prior_matrix() if negative else (None, None)
             result = export_xdr_pq_png(
                 target,
                 peak_nits=peak_nits,
@@ -900,6 +924,9 @@ class FilmDeskEngine:
                 locked_dmin=self.locked_dmin_rgb if negative else None,
                 neutralize_highlights=self.neutralize_highlights,
                 locked_recipe=self._active_locked_recipe() if negative else None,
+                spectral_prior_matrix=prior_mat,
+                spectral_prior_meta=prior_meta,
+                capture_binding=self._current_capture_binding(target),
                 **self._grade_adjustments(),
             )
             self.last_xdr_png, self.last_xdr_avif = result['xdr_png'], result['xdr_avif']
@@ -953,8 +980,37 @@ class FilmDeskEngine:
             return {"ok": True, "preview_path": self.last_preview_path, **self._grade_adjustments()}
 
     def _detect_flat_field(self) -> None:
+        self._flat_field_hash_cache = None
         path = self.workspace / "flat_field.npy"
         self.flat_field_path = str(path) if load_flat_field(path) is not None else ""
+
+    def _inspect_flat_field(self, *, force_rehash: bool = False) -> tuple[bool, str]:
+        """Return (is_valid, sha256) using a (path, dev, ino, size, mtime_ns) stat cache."""
+        if not self.flat_field_path:
+            self._flat_field_hash_cache = None
+            return False, ""
+        p = Path(self.flat_field_path)
+        try:
+            st = p.stat()
+        except OSError:
+            self._flat_field_hash_cache = None
+            return False, ""
+        key = (str(p), int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+        if not force_rehash and self._flat_field_hash_cache is not None and self._flat_field_hash_cache[:5] == key:
+            return self._flat_field_hash_cache[6], self._flat_field_hash_cache[5]
+        is_valid = load_flat_field(p) is not None
+        digest = ""
+        if is_valid:
+            try:
+                digest = file_sha256(p)
+            except OSError:
+                is_valid = False
+        self._flat_field_hash_cache = (*key, digest, is_valid)
+        return is_valid, digest
+
+    def _flat_field_is_valid(self) -> bool:
+        ok, _ = self._inspect_flat_field(force_rehash=False)
+        return ok
 
     def build_flat_field(self, source_path: str | None = None) -> dict[str, Any]:
         with self.operation_lock:
@@ -971,6 +1027,7 @@ class FilmDeskEngine:
             dst = self.workspace / "flat_field.npy"
             build_flat_field(source, dst)
             self.flat_field_path = str(dst)
+            self._inspect_flat_field(force_rehash=True)
             self.publish()
             return {"ok": True, "flat_field_active": True, "flat_field_path": str(dst)}
 
@@ -981,6 +1038,7 @@ class FilmDeskEngine:
             if self.flat_field_path:
                 (self.workspace / "flat_field.npy").unlink(missing_ok=True)
             self.flat_field_path = ""
+            self._flat_field_hash_cache = None
             self.publish()
             return {"ok": True, "flat_field_active": False, "flat_field_path": ""}
 
@@ -988,11 +1046,13 @@ class FilmDeskEngine:
         if profile_id not in SCANNER_PROFILES:
             raise ValueError(f"不支持的扫描仪色彩内核：{profile_id}")
         self.scanner_profile = profile_id
+        self._save_roll_state()
         self.publish()
         return {"ok": True, "scanner_profile": self.scanner_profile}
 
     def set_flip_horizontal(self, enabled: bool) -> dict[str, Any]:
         self.flip_horizontal = bool(enabled)
+        self._save_roll_state()
         self.publish()
         return {"ok": True, "flip_horizontal": self.flip_horizontal}
 
@@ -1024,13 +1084,83 @@ class FilmDeskEngine:
         val = self.meta.get(key)
         return str(val).strip() if val is not None else ""
 
-    def _flat_field_sha256(self) -> str:
-        if not self.flat_field_path or not Path(self.flat_field_path).is_file():
-            return ""
+    def _flat_field_sha256(self, *, force_rehash: bool = False) -> str:
+        ok, digest = self._inspect_flat_field(force_rehash=force_rehash)
+        return digest if ok else ""
+
+    def _current_capture_binding(self, master_path: str | Path | None = None) -> dict[str, Any]:
+        flat_ok, flat_hash = self._inspect_flat_field(force_rehash=False)
+        return {
+            "camera_model": str(self.meta.get("model") or ""),
+            "shutter": self._read_meta_field("shutterspeed"),
+            "iso": self._read_meta_field("iso"),
+            "aperture": self._read_meta_field("aperture"),
+            "flat_field_active": flat_ok,
+            "flat_field_sha256": flat_hash,
+            "roll_lock_mode": self.roll_lock_mode,
+            "locked_dmin_source": self.locked_dmin_source,
+            "master_path": str(master_path) if master_path is not None else "",
+        }
+
+    def _inspect_active_calibration_profile(self) -> tuple[dict[str, Any] | None, str]:
+        """Inspect active calibration file on disk using a stat cache; warn if replaced or corrupted."""
+        if not self.calibration_profile_path:
+            self._calib_file_cache = None
+            return None, self.calibration_profile_warning
+        p = Path(self.calibration_profile_path)
         try:
-            return file_sha256(self.flat_field_path)
+            st = p.stat()
         except OSError:
-            return ""
+            self._calib_file_cache = None
+            warn = f"已激活的标定配置文件已缺失（{p.name}），请重新加载或清除标定配置。"
+            self.calibration_profile_warning = warn
+            return None, warn
+        key = (str(p), int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+        if self._calib_file_cache is not None and self._calib_file_cache[:5] == key:
+            cached_digest, cached_data, cached_err = self._calib_file_cache[5], self._calib_file_cache[6], self._calib_file_cache[7]
+            if cached_err:
+                self.calibration_profile_warning = cached_err
+                return None, cached_err
+            if self.calibration_profile_sha256 and cached_digest != self.calibration_profile_sha256:
+                warn = "已激活的标定配置文件在磁盘上已被替换（SHA-256 变更），请确认是否为预期配置。"
+                self.calibration_profile_warning = warn
+                return cached_data, warn
+            return cached_data, self.calibration_profile_warning
+
+        try:
+            cdata = load_calibration_profile(p)
+            digest = profile_sha256(cdata)
+            warn = ""
+            if self.calibration_profile_sha256 and digest != self.calibration_profile_sha256:
+                warn = "已激活的标定配置文件在磁盘上已被替换（SHA-256 变更），摘要已同步更新，请确认是否为预期配置。"
+                self.calibration_profile_summary = {
+                    "source": str(p),
+                    "profile_sha256": digest,
+                    "model": cdata["model"],
+                    "dmin": cdata["dmin"],
+                    "loocv_mean_de00": cdata.get("loocv_mean_de00"),
+                    "train_metrics": cdata.get("train_metrics"),
+                    "validation_metrics": cdata.get("validation_metrics"),
+                    "metadata": cdata.get("metadata"),
+                }
+            self.calibration_profile_warning = warn
+            self._calib_file_cache = (*key, digest, cdata, "")
+            return cdata, warn
+        except Exception as exc:
+            err = f"已激活的标定配置文件已损坏（{p.name}：{exc}），请重新加载或清除标定配置。"
+            self.calibration_profile_warning = err
+            self._calib_file_cache = (*key, "", None, err)
+            return None, err
+
+    def _current_calibration_warning(self) -> str:
+        _, warn = self._inspect_active_calibration_profile()
+        return warn
+
+    def _current_calibration_dmin_status(self) -> dict[str, Any] | None:
+        cdata, _ = self._inspect_active_calibration_profile()
+        if cdata is None:
+            return None
+        return resolve_calibration_dmin(cdata, current_roll_dmin=self.locked_dmin_rgb)
 
     def _active_locked_recipe(self) -> dict[str, Any] | None:
         return self.locked_roll_recipe if self.roll_lock_mode == "full" else None
@@ -1039,21 +1169,29 @@ class FilmDeskEngine:
         return self.workspace / "roll_state.json"
 
     def _save_roll_state(self) -> None:
-        """Persist roll-lock, anti-drift binding, spectral prior & calibration settings across restarts."""
+        """Persist roll-lock, anti-drift binding, scanner/stock presets, spectral prior & calibration across restarts."""
+        resolved_cam = self.spectral_prior_camera_id or (
+            self._effective_spectral_camera_id() if self.spectral_prior_enabled else ""
+        )
         payload = {
-            "schema_version": 1,
+            "schema_version": 2,
             "locked_dmin_rgb": self.locked_dmin_rgb,
             "locked_dmin_source": self.locked_dmin_source,
+            "locked_dmin_capture_meta": self.locked_dmin_capture_meta,
             "roll_lock_mode": self.roll_lock_mode,
             "locked_roll_recipe": self.locked_roll_recipe,
             "roll_lock_exposure": self.roll_lock_exposure,
             "roll_capture_guard": self.roll_capture_guard,
             "neutralize_highlights": self.neutralize_highlights,
+            "scanner_profile": self.scanner_profile,
+            "darktable_preset": self.darktable_preset,
+            "flip_horizontal": self.flip_horizontal,
             "spectral_prior_enabled": self.spectral_prior_enabled,
-            "spectral_prior_camera_id": self.spectral_prior_camera_id,
+            "spectral_prior_camera_id": resolved_cam,
             "spectral_prior_backlight": self.spectral_prior_backlight,
             "spectral_prior_strength": self.spectral_prior_strength,
             "calibration_profile_path": self.calibration_profile_path,
+            "calibration_profile_sha256": self.calibration_profile_sha256,
         }
         try:
             write_json_atomic(self._roll_state_path(), payload)
@@ -1064,11 +1202,15 @@ class FilmDeskEngine:
         """Restore persisted roll settings for the current workspace safely."""
         self.locked_dmin_rgb = None
         self.locked_dmin_source = ""
+        self.locked_dmin_capture_meta = None
         self.roll_lock_mode = "off"
         self.locked_roll_recipe = None
         self.roll_lock_exposure = None
         self.roll_capture_guard = True
         self.neutralize_highlights = True
+        self.scanner_profile = "noritsu_hs1800"
+        self.darktable_preset = "auto_color"
+        self.flip_horizontal = False
         self.spectral_prior_enabled = False
         self.spectral_prior_camera_id = ""
         self.spectral_prior_backlight = "LED-B5"
@@ -1076,6 +1218,8 @@ class FilmDeskEngine:
         self.calibration_profile_path = ""
         self.calibration_profile_sha256 = ""
         self.calibration_profile_summary = None
+        self.calibration_profile_warning = ""
+        self._calib_file_cache = None
 
         path = self._roll_state_path()
         if not path.is_file():
@@ -1090,6 +1234,8 @@ class FilmDeskEngine:
         if isinstance(dmin, list) and len(dmin) == 3 and all(isinstance(v, (int, float)) and v > 1e-5 for v in dmin):
             self.locked_dmin_rgb = [float(v) for v in dmin]
         self.locked_dmin_source = str(data.get("locked_dmin_source") or "")
+        if isinstance(data.get("locked_dmin_capture_meta"), dict):
+            self.locked_dmin_capture_meta = data["locked_dmin_capture_meta"]
         mode = str(data.get("roll_lock_mode") or "off")
         self.roll_lock_mode = mode if mode in ("off", "dmin", "full") else "off"
         if isinstance(data.get("locked_roll_recipe"), dict):
@@ -1100,6 +1246,22 @@ class FilmDeskEngine:
             self.roll_capture_guard = bool(data["roll_capture_guard"])
         if "neutralize_highlights" in data:
             self.neutralize_highlights = bool(data["neutralize_highlights"])
+
+        sp = str(data.get("scanner_profile") or "")
+        if not sp and isinstance(self.locked_roll_recipe, dict):
+            sp = str(self.locked_roll_recipe.get("scanner_profile") or "")
+        if sp in SCANNER_PROFILES:
+            self.scanner_profile = sp
+
+        dp = str(data.get("darktable_preset") or "")
+        if not dp and isinstance(self.locked_roll_recipe, dict):
+            dp = str(self.locked_roll_recipe.get("preset_id") or "")
+        if dp in FILM_STOCK_PRESETS:
+            self.darktable_preset = dp
+
+        if "flip_horizontal" in data:
+            self.flip_horizontal = bool(data["flip_horizontal"])
+
         self.spectral_prior_enabled = bool(data.get("spectral_prior_enabled", False))
         self.spectral_prior_camera_id = str(data.get("spectral_prior_camera_id") or "")
         bl = str(data.get("spectral_prior_backlight") or "LED-B5")
@@ -1111,24 +1273,38 @@ class FilmDeskEngine:
             self.spectral_prior_strength = 0.35
 
         cpath = str(data.get("calibration_profile_path") or "")
-        if cpath and Path(cpath).is_file():
-            try:
-                cdata = load_calibration_profile(cpath)
-                digest = profile_sha256(cdata)
-                self.calibration_profile_path = str(Path(cpath).expanduser().resolve())
-                self.calibration_profile_sha256 = digest
-                self.calibration_profile_summary = {
-                    "source": self.calibration_profile_path,
-                    "profile_sha256": digest,
-                    "model": cdata["model"],
-                    "dmin": cdata["dmin"],
-                    "loocv_mean_de00": cdata.get("loocv_mean_de00"),
-                    "train_metrics": cdata.get("train_metrics"),
-                    "validation_metrics": cdata.get("validation_metrics"),
-                    "metadata": cdata.get("metadata"),
-                }
-            except Exception:
-                pass
+        saved_digest = str(data.get("calibration_profile_sha256") or "")
+        if cpath:
+            resolved = str(Path(cpath).expanduser().resolve())
+            self.calibration_profile_path = resolved
+            self.calibration_profile_sha256 = saved_digest
+            if Path(resolved).is_file():
+                try:
+                    cdata = load_calibration_profile(resolved)
+                    digest = profile_sha256(cdata)
+                    if saved_digest and digest != saved_digest:
+                        self.calibration_profile_warning = (
+                            "上次激活的标定配置文件在重启前已被修改（SHA-256 变更），已按最新文件加载，请核对。"
+                        )
+                    self.calibration_profile_sha256 = digest
+                    self.calibration_profile_summary = {
+                        "source": resolved,
+                        "profile_sha256": digest,
+                        "model": cdata["model"],
+                        "dmin": cdata["dmin"],
+                        "loocv_mean_de00": cdata.get("loocv_mean_de00"),
+                        "train_metrics": cdata.get("train_metrics"),
+                        "validation_metrics": cdata.get("validation_metrics"),
+                        "metadata": cdata.get("metadata"),
+                    }
+                except Exception as exc:
+                    self.calibration_profile_warning = (
+                        f"上次激活的标定配置文件已损坏（{Path(resolved).name}：{exc}），请重新加载或清除后再导出。"
+                    )
+            else:
+                self.calibration_profile_warning = (
+                    f"上次激活的标定配置文件不存在（{Path(resolved).name}），请重新加载或清除后再导出。"
+                )
 
     def _effective_spectral_camera_id(self) -> str:
         if self.spectral_prior_camera_id:
@@ -1200,9 +1376,12 @@ class FilmDeskEngine:
                 raise ValueError("光谱先验强度必须在 0.0–1.0 之间。")
             self.spectral_prior_strength = round(val, 4)
         if enabled is not None:
-            if enabled and not self._effective_spectral_camera_id():
+            eff_cam = self._effective_spectral_camera_id()
+            if enabled and not eff_cam:
                 raise ValueError("启用相机光谱先验前请先连接已内置 SSF 的相机，或手动选择一台相机型号。")
             self.spectral_prior_enabled = bool(enabled)
+            if self.spectral_prior_enabled and not self.spectral_prior_camera_id and eff_cam:
+                self.spectral_prior_camera_id = eff_cam
 
         self._save_roll_state()
         target = self._resolve_active_mosaic()
@@ -1248,14 +1427,36 @@ class FilmDeskEngine:
         self.publish()
         return {"ok": True, "roll_capture_guard": self.roll_capture_guard}
 
-    def render_chart_preview(self, chart_path: str) -> dict[str, Any]:
+    def render_chart_preview(
+        self,
+        chart_path: str,
+        *,
+        slot: str = "train",
+        flip_horizontal: bool = False,
+        rotation_deg: int = 0,
+    ) -> dict[str, Any]:
         src = Path(chart_path).expanduser().resolve()
         if not src.is_file():
             raise FileNotFoundError(f"找不到色卡线性 TIFF：{src}")
-        dst = self.workspace / ".chart_preview.jpg"
-        info = generate_quick_negative_preview(src, out_jpg=dst, max_width=1600)
+        slot_clean = "val" if str(slot).lower().strip() == "val" else "train"
+        dst = self.workspace / f".chart_preview_{slot_clean}.jpg"
+        info = generate_quick_negative_preview(
+            src,
+            out_jpg=dst,
+            max_width=1600,
+            flip_horizontal=bool(flip_horizontal),
+            rotation_deg=int(rotation_deg),
+        )
         w, h = info["mosaic_size"]
-        return {"ok": True, "preview_path": str(dst), "width": int(w), "height": int(h)}
+        return {
+            "ok": True,
+            "slot": slot_clean,
+            "preview_path": str(dst),
+            "width": int(w),
+            "height": int(h),
+            "flip_horizontal": bool(flip_horizontal),
+            "rotation_deg": int(rotation_deg) % 360,
+        }
 
     def fit_colorchecker_chart(
         self,
@@ -1272,6 +1473,8 @@ class FilmDeskEngine:
         camera_model: str = "",
         scene_illuminant: str = "",
         scan_backlight: str = "",
+        flip_horizontal: bool = False,
+        rotation_deg: int = 0,
         output_path: str | None = None,
         activate: bool = True,
     ) -> dict[str, Any]:
@@ -1284,13 +1487,22 @@ class FilmDeskEngine:
             val_hash = file_sha256(val_src)
             if val_hash == chart_hash:
                 raise ValueError("验证色卡与训练色卡文件内容完全相同（SHA-256 一致），不能用同一帧兼作训练与独立验证。")
+            if not val_corners or len(val_corners) != 4:
+                raise ValueError(
+                    "提供独立验证色卡时必须单独标注验证帧的 4 个角点（val_corners），禁止直接复用训练帧角点。"
+                )
         else:
             val_src = None
 
         ref = load_colorchecker_reference(reference_id)
         base_info = sample_film_base_roi(base_src)
         train_pts = [(float(p[0]), float(p[1])) for p in corners]
-        train_patches, _ = sample_colorchecker_patches(chart_src, train_pts)
+        train_patches, _ = sample_colorchecker_patches(
+            chart_src,
+            train_pts,
+            flip_horizontal=bool(flip_horizontal),
+            rotation_deg=int(rotation_deg),
+        )
 
         profile = fit_calibration_profile(
             train_patches,
@@ -1301,6 +1513,12 @@ class FilmDeskEngine:
             scene_illuminant=scene_illuminant,
             scan_backlight=scan_backlight or self.spectral_prior_backlight,
             reference=ref,
+            capture_conditions={
+                **self._current_capture_binding(chart_src),
+                "base_source": str(base_src),
+                "flip_horizontal": bool(flip_horizontal),
+                "rotation_deg": int(rotation_deg) % 360,
+            },
         )
         profile["inputs"] = {
             "base_sha256": file_sha256(base_src),
@@ -1310,8 +1528,14 @@ class FilmDeskEngine:
         train_eval = evaluate_calibration_patches(train_patches, profile, reference=ref)
         val_eval = None
         if val_src is not None:
-            v_pts = [(float(p[0]), float(p[1])) for p in (val_corners or corners)]
-            val_patches, _ = sample_colorchecker_patches(val_src, v_pts)
+            assert val_corners is not None
+            v_pts = [(float(p[0]), float(p[1])) for p in val_corners]
+            val_patches, _ = sample_colorchecker_patches(
+                val_src,
+                v_pts,
+                flip_horizontal=bool(flip_horizontal),
+                rotation_deg=int(rotation_deg),
+            )
             val_eval = evaluate_calibration_patches(
                 val_patches,
                 profile,
@@ -1351,10 +1575,13 @@ class FilmDeskEngine:
             "activated": activated,
         }
 
-    def _compute_roll_lock_warning(self) -> str:
-        if self.roll_lock_mode == "off" or not self.roll_lock_exposure:
-            return ""
+    def _compute_roll_lock_warning(self, *, force_flat_rehash: bool = False) -> str:
         diffs: list[str] = []
+        flat_ok, cur_hash = self._inspect_flat_field(force_rehash=force_flat_rehash)
+        if self.flat_field_path and not flat_ok:
+            diffs.append("平场文件已缺失或损坏（请重新采集或清除平场）")
+        if self.roll_lock_mode == "off" or not self.roll_lock_exposure:
+            return f"平场异常：{'；'.join(diffs)}。" if diffs else ""
         locked_shutter = str(self.roll_lock_exposure.get("shutter") or "")
         cur_shutter = self._read_meta_field("shutterspeed")
         if locked_shutter and cur_shutter and locked_shutter != cur_shutter:
@@ -1374,17 +1601,41 @@ class FilmDeskEngine:
         elif bool(locked_ap) != bool(cur_ap):
             diffs.append(f"光圈 {locked_ap or '未知'} → {cur_ap or '未知'}")
         locked_flat = bool(self.roll_lock_exposure.get("flat_field_active", False))
-        cur_flat = bool(self.flat_field_path)
-        if locked_flat != cur_flat:
-            diffs.append(f"平场 {'开' if locked_flat else '关'} → {'开' if cur_flat else '关'}")
-        elif locked_flat and cur_flat:
+        if locked_flat != flat_ok:
+            if not (self.flat_field_path and not flat_ok):
+                diffs.append(f"平场 {'开' if locked_flat else '关'} → {'开' if flat_ok else '关'}")
+        elif locked_flat and flat_ok:
             locked_hash = str(self.roll_lock_exposure.get("flat_field_sha256") or "")
-            cur_hash = self._flat_field_sha256()
             if locked_hash and cur_hash and locked_hash != cur_hash:
                 diffs.append("平场增益文件已更换（SHA-256 变更）")
         if diffs:
             return f"当前翻拍条件与锁卷基准不一致（{'；'.join(diffs)}），跨格片基与密度可能发生偏移。"
         return ""
+
+    def _refresh_live_preview_after_mode_change(self) -> None:
+        target = self._resolve_active_mosaic()
+        if not target or self.joining:
+            self.preview_stale = False
+            return
+        try:
+            prior_mat, _ = self._active_spectral_prior_matrix()
+            prev = render_fast_adjusted_preview(
+                target,
+                preset_id=self.darktable_preset,
+                scanner_profile=self.scanner_profile,
+                flip_horizontal=self.flip_horizontal,
+                locked_dmin=self.locked_dmin_rgb,
+                neutralize_highlights=self.neutralize_highlights,
+                locked_recipe=self._active_locked_recipe(),
+                calibration_profile=self.calibration_profile_path or None,
+                spectral_prior_matrix=prior_mat,
+                **self._grade_adjustments(),
+            )
+            self.last_preview_path = prev["preview_path"]
+            self.last_dmin_rgb = prev["dmin_rgb"]
+            self.preview_stale = False
+        except Exception:
+            self.preview_stale = True
 
     def set_calibration_profile(self, path: str | None) -> dict[str, Any]:
         """Load and strictly validate a measured .filmdesk_calib.json profile (or clear when empty)."""
@@ -1392,7 +1643,10 @@ class FilmDeskEngine:
             self.calibration_profile_path = ""
             self.calibration_profile_sha256 = ""
             self.calibration_profile_summary = None
+            self.calibration_profile_warning = ""
+            self._calib_file_cache = None
             self._save_roll_state()
+            self._refresh_live_preview_after_mode_change()
             self.note = "已清除实测标定配置，恢复默认密度引擎。"
             self.publish()
             return {
@@ -1400,6 +1654,8 @@ class FilmDeskEngine:
                 "calibration_profile_path": "",
                 "calibration_profile_sha256": "",
                 "calibration_profile_summary": None,
+                "calibration_dmin_status": None,
+                "preview_path": self.last_preview_path,
             }
         resolved = str(Path(path).expanduser().resolve())
         data = load_calibration_profile(resolved)
@@ -1417,16 +1673,47 @@ class FilmDeskEngine:
         self.calibration_profile_path = resolved
         self.calibration_profile_sha256 = digest
         self.calibration_profile_summary = summary
+        self.calibration_profile_warning = ""
+        self._calib_file_cache = None
         self._save_roll_state()
+        self._refresh_live_preview_after_mode_change()
+        dmin_status = resolve_calibration_dmin(data, current_roll_dmin=self.locked_dmin_rgb)
         film = (data.get("metadata") or {}).get("film_stock") or Path(resolved).name
-        self.note = f"已加载实测标定配置（{film} · {data['model']}），预览与 SDR 导出将直接启用 calibrated 引擎。"
+        self.note = f"已加载实测标定配置（{film} · {data['model']}），预览与 SDR 导出已切换为 calibrated 引擎。"
         self.publish()
         return {
             "ok": True,
             "calibration_profile_path": self.calibration_profile_path,
             "calibration_profile_sha256": self.calibration_profile_sha256,
             "calibration_profile_summary": self.calibration_profile_summary,
+            "calibration_dmin_status": dmin_status,
+            "preview_path": self.last_preview_path,
         }
+
+    def _read_photo_capture_meta(self, target_path: Path) -> dict[str, Any]:
+        """Extract capture-time exposure/flat-field metadata recorded alongside a check RAW or TIFF."""
+        meta: dict[str, Any] = {}
+        try:
+            st = target_path.stat()
+            meta["captured_at"] = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(timespec="seconds")
+        except OSError:
+            pass
+        sidecar = target_path.with_suffix(".json")
+        if sidecar.is_file():
+            try:
+                raw_sc = json.loads(sidecar.read_text(encoding="utf-8"))
+                if isinstance(raw_sc, dict):
+                    cm = raw_sc.get("capture_meta")
+                    if isinstance(cm, dict):
+                        meta.update({k: v for k, v in cm.items() if v not in (None, "")})
+                    sh = raw_sc.get("measured_shutter") or raw_sc.get("exif_shutter")
+                    if sh and not meta.get("shutter"):
+                        meta["shutter"] = str(sh).strip()
+                    if raw_sc.get("exif_iso") and not meta.get("iso"):
+                        meta["iso"] = str(raw_sc["exif_iso"]).strip()
+            except Exception:
+                pass
+        return meta
 
     def set_neutralize_highlights(self, enabled: bool) -> dict[str, Any]:
         self.neutralize_highlights = bool(enabled)
@@ -1466,8 +1753,8 @@ class FilmDeskEngine:
             "shutter": self._read_meta_field("shutterspeed"),
             "iso": self._read_meta_field("iso"),
             "aperture": self._read_meta_field("aperture"),
-            "flat_field_active": bool(self.flat_field_path),
-            "flat_field_sha256": self._flat_field_sha256(),
+            "flat_field_active": self._flat_field_is_valid(),
+            "flat_field_sha256": self._flat_field_sha256(force_rehash=True),
             "master_path": str(target_path) if target_path is not None else "",
         }
 
@@ -1475,6 +1762,7 @@ class FilmDeskEngine:
             if self.last_dmin_rgb and len(self.last_dmin_rgb) == 3:
                 self.locked_dmin_rgb = [round(float(x), 5) for x in self.last_dmin_rgb]
                 self.locked_dmin_source = "当前组测算片基"
+                self.locked_dmin_capture_meta = capture_binding
                 self.roll_lock_mode = "dmin"
                 self.locked_roll_recipe = None
                 self.roll_lock_exposure = capture_binding
@@ -1489,10 +1777,17 @@ class FilmDeskEngine:
                 }
             raise ValueError("当前没有可供采样片基的拼接母版或 RAW 原片，请先拍一张测光片头或完成拼接。")
 
+        photo_meta = self._read_photo_capture_meta(target_path)
+
         if mode == "full" and target_path.suffix.lower() in (".tif", ".tiff"):
-            # Preserve previously measured film-base Dmin instead of overwriting it from an image frame.
+            # Preserve previously measured film-base Dmin and its original capture binding when upgrading dmin -> full.
             preserved_dmin = list(self.locked_dmin_rgb) if (self.locked_dmin_rgb and len(self.locked_dmin_rgb) == 3) else None
             dmin_source = self.locked_dmin_source if preserved_dmin is not None else source_label
+            effective_binding = (
+                dict(self.roll_lock_exposure)
+                if (preserved_dmin is not None and isinstance(self.roll_lock_exposure, dict))
+                else capture_binding
+            )
             recipe = extract_roll_recipe(
                 target_path,
                 scanner_profile=self.scanner_profile,
@@ -1501,13 +1796,17 @@ class FilmDeskEngine:
                 locked_dmin=preserved_dmin,
             )
             recipe["dmin_source"] = dmin_source
+            recipe["dmin_captured_at"] = (self.locked_dmin_capture_meta or {}).get("captured_at") or photo_meta.get("captured_at", "")
             recipe["tone_source"] = source_label
-            recipe["capture_binding"] = capture_binding
+            recipe["tone_captured_at"] = photo_meta.get("captured_at", "")
+            recipe["capture_binding"] = effective_binding
             self.locked_roll_recipe = recipe
             self.roll_lock_mode = "full"
-            self.roll_lock_exposure = capture_binding
+            self.roll_lock_exposure = effective_binding
             self.locked_dmin_rgb = [round(float(x), 5) for x in recipe["dmin"]]
             self.locked_dmin_source = dmin_source
+            if preserved_dmin is None:
+                self.locked_dmin_capture_meta = {**capture_binding, **photo_meta}
             self.last_dmin_rgb = self.locked_dmin_rgb
             self._save_roll_state()
             self.note = (
@@ -1522,12 +1821,37 @@ class FilmDeskEngine:
                 "locked_roll_recipe": self.locked_roll_recipe,
             }
 
-        dmin = estimate_dmin_from_file(target_path)
+        # Verify photo-time exposure matches current camera setting before locking Dmin
+        photo_shutter = str(photo_meta.get("shutter") or "")
+        cur_shutter = str(capture_binding.get("shutter") or "")
+        if photo_shutter and cur_shutter and photo_shutter != cur_shutter:
+            raise ValueError(
+                f"片基照片（{target_path.name}）拍摄快门为 {photo_shutter}，但当前相机快门已改为 {cur_shutter}，禁止误配锁定；"
+                f"请将相机调回 {photo_shutter} 或在 {cur_shutter} 下重新拍摄一张空白片基。"
+            )
+        photo_iso = str(photo_meta.get("iso") or "")
+        cur_iso = str(capture_binding.get("iso") or "")
+        if photo_iso and cur_iso and photo_iso != cur_iso:
+            raise ValueError(
+                f"片基照片（{target_path.name}）拍摄 ISO 为 {photo_iso}，但当前相机 ISO 已改为 {cur_iso}，禁止误配锁定；"
+                "请恢复一致参数或重新拍摄空白片基。"
+            )
+
+        bound_meta = {
+            **capture_binding,
+            **({k: v for k, v in photo_meta.items() if v not in (None, "")}),
+            "master_path": str(target_path),
+        }
+        dmin = estimate_dmin_from_file(
+            target_path,
+            flat_field_path=self.flat_field_path if self._flat_field_is_valid() else None,
+        )
         self.locked_dmin_rgb = dmin
         self.locked_dmin_source = source_label
+        self.locked_dmin_capture_meta = bound_meta
         self.roll_lock_mode = "dmin"
         self.locked_roll_recipe = None
-        self.roll_lock_exposure = capture_binding
+        self.roll_lock_exposure = bound_meta
         self.last_dmin_rgb = dmin
         self._save_roll_state()
         self.note = f"已锁定整卷片基 Dmin（{' / '.join(f'{v:.3f}' for v in dmin)}），后续同卷画格将沿用同一片基。"
@@ -1537,12 +1861,14 @@ class FilmDeskEngine:
             "roll_lock_mode": self.roll_lock_mode,
             "locked_dmin_rgb": self.locked_dmin_rgb,
             "locked_dmin_source": self.locked_dmin_source,
+            "locked_dmin_capture_meta": self.locked_dmin_capture_meta,
             "locked_roll_recipe": None,
         }
 
     def clear_roll_dmin(self) -> dict[str, Any]:
         self.locked_dmin_rgb = None
         self.locked_dmin_source = ""
+        self.locked_dmin_capture_meta = None
         self.roll_lock_mode = "off"
         self.locked_roll_recipe = None
         self.roll_lock_exposure = None
@@ -1593,6 +1919,7 @@ class FilmDeskEngine:
             self.darktable_preset = preset_id
             self.scanner_profile = prof
             self.flip_horizontal = flip
+            self._save_roll_state()
             label = FILM_STOCK_PRESETS[preset_id]["short_label"]
             scanner_label = SCANNER_PROFILES[prof]["short_label"]
             self.stitch_progress = (
@@ -1618,10 +1945,12 @@ class FilmDeskEngine:
                 calibration_profile=active_calib,
                 spectral_prior_matrix=prior_mat if active_calib is None else None,
                 spectral_prior_meta=prior_meta if active_calib is None else None,
+                capture_binding=self._current_capture_binding(target),
                 **self._grade_adjustments(),
             )
             self.last_graded_path = res["output"]
             self.last_preview_path = res["preview_path"]
+            self.preview_stale = False
             self.last_dmin_rgb = res["dmin_rgb"]
             self.stitch_progress = f"{scanner_label} 出片完成（{label}）：{Path(res['output']).name}"
             self.note = self.stitch_progress
@@ -1653,6 +1982,18 @@ class FilmDeskEngine:
             new_ws = Path(cmd["path"]).expanduser().resolve()
             new_ws.mkdir(parents=True, exist_ok=True)
             self.workspace = new_ws
+            # Clear stale session/master references from previous workspace
+            self.out = None
+            self.session_name = ""
+            self.active_mosaic_path = ""
+            self.last_mosaic_path = ""
+            self.last_hdr_mosaic = ""
+            self.last_preview_path = ""
+            self.preview_stale = False
+            self.last_graded_path = ""
+            self.last_xdr_png = ""
+            self.last_xdr_avif = ""
+            self.last_dmin_rgb = None
             self._detect_flat_field()
             self._load_roll_state()
             self.note = f"已切换工作目录至 {self.workspace}"
@@ -1702,6 +2043,7 @@ class FilmDeskEngine:
             if pid not in FILM_STOCK_PRESETS:
                 raise ValueError(f"不支持的胶卷预设：{pid}")
             self.darktable_preset = pid
+            self._save_roll_state()
             self.note = f"已选择胶卷去色罩预设：{FILM_STOCK_PRESETS[pid]['label']}。"
             return
         if action == "set_brackets":
@@ -2029,6 +2371,14 @@ class FilmDeskEngine:
         shutter_field = fields.get("shutterspeed") or {}
         meas_lbl = str(self.stats.get("exif_shutter") or shutter_field.get("value", ""))
         self.stats["measured_shutter"] = meas_lbl
+        self.stats["capture_meta"] = {
+            "shutter": meas_lbl,
+            "iso": self._read_meta_field("iso"),
+            "aperture": self._read_meta_field("aperture"),
+            "captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "flat_field_active": self._flat_field_is_valid(),
+            "flat_field_sha256": self._flat_field_sha256(force_rehash=False),
+        }
         chs = self.stats.get("channels") or {}
         meas_sec = self.stats.get("exif_exposure_sec") or parse_shutter_seconds(meas_lbl)
         if chs and meas_sec:
@@ -2070,23 +2420,32 @@ class FilmDeskEngine:
         if self.joining:
             raise ValueError("拼接或导出期间不可拍摄。")
         if self.roll_lock_mode != "off" and self.roll_capture_guard:
-            # On tile #1 of a USB frame, refresh camera fields once to catch physical dial bumps.
-            if self.mode == "usb" and self.cam is not None and not self.history:
+            # Refresh camera fields before EVERY USB shot (including tile #2+ and retries) and fail closed on read error.
+            if self.mode == "usb" and self.cam is not None:
                 try:
                     self.meta = self.cam.info()
-                except Exception:
-                    pass
-            drift_warn = self._compute_roll_lock_warning()
+                except Exception as exc:
+                    msg = f"拍摄前无法读取相机曝光参数（{exc}），已急停以防跨格漂移。"
+                    self.disarm(f"防漂移拦截 · {msg}")
+                    raise RuntimeError(f"防漂移拦截：{msg}") from exc
+            drift_warn = self._compute_roll_lock_warning(force_flat_rehash=True)
             if drift_warn:
                 self.disarm(f"防漂移拦截 · {drift_warn}")
                 raise RuntimeError(f"防漂移拦截：{drift_warn}")
         pf = None
         if self.mode == "usb" and self.cam is not None and hasattr(self.cam, "preflight_capture"):
-            cached_f = (self.meta.get("fields") or None) if self.history else None
+            cached_f = (self.meta.get("fields") or None) if (self.history and not (self.roll_lock_mode != "off" and self.roll_capture_guard)) else None
             try:
                 pf = self.cam.preflight_capture(cached_fields=cached_f)
             except TypeError:
                 pf = self.cam.preflight_capture()
+            if isinstance(pf, dict) and isinstance(pf.get("fields"), dict):
+                self.meta = {**self.meta, "fields": pf["fields"]}
+                if self.roll_lock_mode != "off" and self.roll_capture_guard:
+                    drift_warn_pf = self._compute_roll_lock_warning(force_flat_rehash=False)
+                    if drift_warn_pf:
+                        self.disarm(f"防漂移拦截 · {drift_warn_pf}")
+                        raise RuntimeError(f"防漂移拦截：{drift_warn_pf}")
         out = self.ensure_session_dir()
         if shutil.disk_usage(out).free < 100_000_000:
             raise OSError("可用磁盘空间不足 100 MB，停止采集。")

@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from "react";
-import { CheckCircle2, Crosshair, RotateCcw, Sparkles, X } from "lucide-react";
+import { CheckCircle2, Crosshair, FlipHorizontal2, RotateCcw, RotateCw, Sparkles, X } from "lucide-react";
 import { pickFileNative } from "../api/client";
 import type { FilmDeskClient } from "../api/client";
 import type { ChartFitResponse, ColorPriorsInfo } from "../types";
@@ -10,25 +10,79 @@ interface ChartCalibrationModalProps {
   defaultCameraModel?: string;
   defaultBacklight?: string;
   defaultChartPath?: string;
+  defaultFlipHorizontal?: boolean;
   onClose: () => void;
   onActivated: (res: ChartFitResponse) => void;
 }
 
-const CORNER_LABELS = ["1 左上 (深肤色外角)", "2 右上 (蓝绿外角)", "3 右下 (纯黑外角)", "4 左下 (纯白外角)"];
+const CORNER_LABELS = [
+  "1 左上 (#1 深肤色外角)",
+  "2 右上 (#6 蓝绿外角)",
+  "3 右下 (#24 纯黑外角)",
+  "4 左下 (#19 纯白外角)",
+];
 
-function bilinearPoint(corners: [number, number][], u: number, v: number): [number, number] {
-  const [tl, tr, br, bl] = corners;
-  const x =
-    (1 - u) * (1 - v) * tl[0] +
-    u * (1 - v) * tr[0] +
-    u * v * br[0] +
-    (1 - u) * v * bl[0];
-  const y =
-    (1 - u) * (1 - v) * tl[1] +
-    u * (1 - v) * tr[1] +
-    u * v * br[1] +
-    (1 - u) * v * bl[1];
-  return [x, y];
+const CHART_W = 600;
+const CHART_H = 400;
+const CHART_DST_CORNERS: [number, number][] = [
+  [0, 0],
+  [CHART_W - 1, 0],
+  [CHART_W - 1, CHART_H - 1],
+  [0, CHART_H - 1],
+];
+
+/**
+ * Exact 3x3 perspective homography solver (8x8 Gaussian elimination with partial pivoting)
+ * mapping canonical 600x400 ColorChecker coordinates -> image pixel coordinates, matching
+ * OpenCV `cv.getPerspectiveTransform` to sub-pixel precision.
+ */
+export function solveHomography(
+  srcPts: [number, number][],
+  dstPts: [number, number][]
+): number[] | null {
+  if (srcPts.length !== 4 || dstPts.length !== 4) return null;
+  const A: number[][] = [];
+  for (let i = 0; i < 4; i++) {
+    const [u, v] = srcPts[i];
+    const [x, y] = dstPts[i];
+    A.push([u, v, 1, 0, 0, 0, -u * x, -v * x, x]);
+    A.push([0, 0, 0, u, v, 1, -u * y, -v * y, y]);
+  }
+  const n = 8;
+  for (let col = 0; col < n; col++) {
+    let pivotRow = col;
+    let maxAbs = Math.abs(A[col][col]);
+    for (let r = col + 1; r < n; r++) {
+      const v = Math.abs(A[r][col]);
+      if (v > maxAbs) {
+        maxAbs = v;
+        pivotRow = r;
+      }
+    }
+    if (maxAbs < 1e-12) return null;
+    if (pivotRow !== col) {
+      const tmp = A[col];
+      A[col] = A[pivotRow];
+      A[pivotRow] = tmp;
+    }
+    const diag = A[col][col];
+    for (let c = col; c <= n; c++) A[col][c] /= diag;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = A[r][col];
+      if (Math.abs(factor) < 1e-15) continue;
+      for (let c = col; c <= n; c++) {
+        A[r][c] -= factor * A[col][c];
+      }
+    }
+  }
+  return [A[0][n], A[1][n], A[2][n], A[3][n], A[4][n], A[5][n], A[6][n], A[7][n], 1];
+}
+
+export function projectHomography(H: number[], u: number, v: number): [number, number] {
+  const w = H[6] * u + H[7] * v + H[8];
+  const denom = Math.abs(w) < 1e-12 ? 1e-12 : w;
+  return [(H[0] * u + H[1] * v + H[2]) / denom, (H[3] * u + H[4] * v + H[5]) / denom];
 }
 
 export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
@@ -37,6 +91,7 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
   defaultCameraModel = "",
   defaultBacklight = "LED-B5",
   defaultChartPath = "",
+  defaultFlipHorizontal = false,
   onClose,
   onActivated,
 }) => {
@@ -50,12 +105,20 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
   const [cameraModel, setCameraModel] = useState(defaultCameraModel);
   const [sceneLight, setSceneLight] = useState("Daylight D55");
   const [scanBacklight, setScanBacklight] = useState(defaultBacklight);
+  const [flipHorizontal, setFlipHorizontal] = useState(defaultFlipHorizontal);
+  const [rotationDeg, setRotationDeg] = useState<0 | 90 | 180 | 270>(0);
   const [activateAfter, setActivateAfter] = useState(true);
 
-  const [previewPath, setPreviewPath] = useState("");
+  const [activeSlot, setActiveSlot] = useState<"train" | "val">("train");
+  const [trainPreviewPath, setTrainPreviewPath] = useState("");
+  const [trainImgSize, setTrainImgSize] = useState<[number, number] | null>(null);
+  const [trainCorners, setTrainCorners] = useState<[number, number][]>([]);
+
+  const [valPreviewPath, setValPreviewPath] = useState("");
+  const [valImgSize, setValImgSize] = useState<[number, number] | null>(null);
+  const [valCorners, setValCorners] = useState<[number, number][]>([]);
+
   const [previewRev, setPreviewRev] = useState(0);
-  const [imgSize, setImgSize] = useState<[number, number] | null>(null);
-  const [corners, setCorners] = useState<[number, number][]>([]);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [fitting, setFitting] = useState(false);
   const [error, setError] = useState("");
@@ -63,21 +126,51 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
 
   const imgRef = useRef<HTMLImageElement | null>(null);
 
-  const loadChartPreview = async (path: string) => {
+  const loadSlotPreview = async (
+    slot: "train" | "val",
+    path: string,
+    orient?: { flip: boolean; rot: 0 | 90 | 180 | 270 }
+  ) => {
     if (!client || !path) return;
+    const flip = orient ? orient.flip : flipHorizontal;
+    const rot = orient ? orient.rot : rotationDeg;
     setError("");
     setLoadingPreview(true);
     setResult(null);
     try {
-      const res = await client.renderChartPreview(path);
-      setPreviewPath(res.preview_path);
-      setImgSize([res.width, res.height]);
+      const res = await client.renderChartPreview(path, {
+        slot,
+        flip_horizontal: flip,
+        rotation_deg: rot,
+      });
+      if (slot === "train") {
+        setTrainPreviewPath(res.preview_path);
+        setTrainImgSize([res.width, res.height]);
+        setTrainCorners([]);
+      } else {
+        setValPreviewPath(res.preview_path);
+        setValImgSize([res.width, res.height]);
+        setValCorners([]);
+      }
       setPreviewRev((n) => n + 1);
-      setCorners([]);
+      setActiveSlot(slot);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoadingPreview(false);
+    }
+  };
+
+  const applyOrientationChange = async (nextFlip: boolean, nextRot: 0 | 90 | 180 | 270) => {
+    setFlipHorizontal(nextFlip);
+    setRotationDeg(nextRot);
+    setTrainCorners([]);
+    setValCorners([]);
+    if (chartPath) {
+      await loadSlotPreview("train", chartPath, { flip: nextFlip, rot: nextRot });
+    }
+    if (valChartPath) {
+      await loadSlotPreview("val", valChartPath, { flip: nextFlip, rot: nextRot });
     }
   };
 
@@ -90,48 +183,71 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
     const p = await pickFileNative("选择 0 EV ColorChecker 24 色卡线性 TIFF", ["tif", "tiff"], "Linear TIFF");
     if (p) {
       setChartPath(p);
-      await loadChartPreview(p);
+      await loadSlotPreview("train", p);
     }
   };
 
   const handlePickValChart = async () => {
     const p = await pickFileNative("选择独立验证色卡线性 TIFF（可选）", ["tif", "tiff"], "Linear TIFF");
-    if (p) setValChartPath(p);
+    if (p) {
+      setValChartPath(p);
+      await loadSlotPreview("val", p);
+    }
   };
 
+  const curPreviewPath = activeSlot === "train" ? trainPreviewPath : valPreviewPath;
+  const curImgSize = activeSlot === "train" ? trainImgSize : valImgSize;
+  const curCorners = activeSlot === "train" ? trainCorners : valCorners;
+  const setCurCorners = activeSlot === "train" ? setTrainCorners : setValCorners;
+
   const handleCanvasClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!imgRef.current || !imgSize || corners.length >= 4) return;
+    if (!imgRef.current || !curImgSize || curCorners.length >= 4) return;
     const rect = imgRef.current.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const relX = (e.clientX - rect.left) / rect.width;
     const relY = (e.clientY - rect.top) / rect.height;
     if (relX < 0 || relX > 1 || relY < 0 || relY > 1) return;
-    const px = Number((relX * imgSize[0]).toFixed(1));
-    const py = Number((relY * imgSize[1]).toFixed(1));
-    setCorners((prev) => [...prev, [px, py]]);
+    const px = Number((relX * curImgSize[0]).toFixed(1));
+    const py = Number((relY * curImgSize[1]).toFixed(1));
+    setCurCorners((prev) => [...prev, [px, py]]);
   };
 
-  const patchRects = useMemo(() => {
-    if (corners.length !== 4 || !imgSize) return [];
-    const [w, h] = imgSize;
-    const polys: string[] = [];
+  const patchOverlays = useMemo(() => {
+    if (curCorners.length !== 4 || !curImgSize) return [];
+    const H = solveHomography(CHART_DST_CORNERS, curCorners);
+    if (!H) return [];
+    const [w, h] = curImgSize;
+    const items: { idx: number; points: string; cx: number; cy: number; tag?: string }[] = [];
+    const cell = 100;
+    const margin = 25;
+    let idx = 0;
     for (let r = 0; r < 4; r++) {
       for (let c = 0; c < 6; c++) {
-        const u0 = (c + 0.25) / 6;
-        const u1 = (c + 0.75) / 6;
-        const v0 = (r + 0.25) / 4;
-        const v1 = (r + 0.75) / 4;
+        const u0 = c * cell + margin;
+        const u1 = (c + 1) * cell - margin;
+        const v0 = r * cell + margin;
+        const v1 = (r + 1) * cell - margin;
         const pts = [
-          bilinearPoint(corners, u0, v0),
-          bilinearPoint(corners, u1, v0),
-          bilinearPoint(corners, u1, v1),
-          bilinearPoint(corners, u0, v1),
+          projectHomography(H, u0, v0),
+          projectHomography(H, u1, v0),
+          projectHomography(H, u1, v1),
+          projectHomography(H, u0, v1),
         ];
-        polys.push(pts.map(([x, y]) => `${(x / w) * 100},${(y / h) * 100}`).join(" "));
+        const [cxPx, cyPx] = projectHomography(H, (u0 + u1) / 2, (v0 + v1) / 2);
+        const tag =
+          idx === 0 ? "#1深肤" : idx === 5 ? "#6蓝绿" : idx === 18 ? "#19白" : idx === 23 ? "#24黑" : undefined;
+        items.push({
+          idx,
+          points: pts.map(([x, y]) => `${(x / w) * 100},${(y / h) * 100}`).join(" "),
+          cx: (cxPx / w) * 100,
+          cy: (cyPx / h) * 100,
+          tag,
+        });
+        idx++;
       }
     }
-    return polys;
-  }, [corners, imgSize]);
+    return items;
+  }, [curCorners, curImgSize]);
 
   const runFit = async () => {
     if (!client) return;
@@ -139,8 +255,13 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
       setError("请先选择同卷「空白片基 TIFF」与「0 EV 色卡 TIFF」。");
       return;
     }
-    if (corners.length !== 4) {
-      setError("请在色卡预览图上按顺时针依次点选 4 个角点（左上 → 右上 → 右下 → 左下）。");
+    if (trainCorners.length !== 4) {
+      setError("请在「训练色卡」预览图上按顺时针依次点选 4 个角点（#1深肤色 → #6蓝绿 → #24纯黑 → #19纯白）。");
+      return;
+    }
+    if (valChartPath && valCorners.length !== 4) {
+      setError("已选择独立验证色卡，请切换至「独立验证色卡」标签并单独标注其 4 个角点（禁止复用训练角点）。");
+      setActiveSlot("val");
       return;
     }
     setError("");
@@ -149,9 +270,9 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
       const res = await client.fitColorCheckerChart({
         base_path: basePath,
         chart_path: chartPath,
-        corners,
+        corners: trainCorners,
         val_chart_path: valChartPath || null,
-        val_corners: valChartPath ? corners : null,
+        val_corners: valChartPath ? valCorners : null,
         val_ev: Number(valEv) || 0,
         reference_id: refId,
         model,
@@ -159,6 +280,8 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
         camera_model: cameraModel,
         scene_illuminant: sceneLight,
         scan_backlight: scanBacklight,
+        flip_horizontal: flipHorizontal,
+        rotation_deg: rotationDeg,
         activate: activateAfter,
       });
       setResult(res);
@@ -170,7 +293,13 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
     }
   };
 
-  const previewUrl = client && previewPath ? client.previewImageUrl(previewPath, previewRev) : "";
+  const previewUrl = client && curPreviewPath ? client.previewImageUrl(curPreviewPath, previewRev) : "";
+  const canSubmit =
+    !fitting &&
+    Boolean(basePath) &&
+    Boolean(chartPath) &&
+    trainCorners.length === 4 &&
+    (!valChartPath || valCorners.length === 4);
 
   return (
     <div
@@ -202,7 +331,7 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
           <div>
             <strong style={{ fontSize: 15 }}>可视化 4 角点选 ColorChecker 24 实测标定向导</strong>
             <div className="muted" style={{ fontSize: 12 }}>
-              零命令行生成 `.filmdesk_calib.json` 与 CIEDE2000 (ΔE₀₀) 定量评测报告
+              前后端共享 3×3 透视单应矩阵 · 训练帧与独立验证帧分开标注 · 自动真色卡校验
             </div>
           </div>
           <button className="ghost" onClick={onClose} style={{ padding: "4px 8px" }}>
@@ -236,9 +365,9 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
                     className="ghost"
                     style={{ padding: "2px 7px", fontSize: 11.5 }}
                     disabled={loadingPreview}
-                    onClick={() => loadChartPreview(chartPath)}
+                    onClick={() => loadSlotPreview("train", chartPath)}
                   >
-                    {loadingPreview ? "加载中…" : "载入预览"}
+                    {loadingPreview && activeSlot === "train" ? "加载中…" : "载入预览"}
                   </button>
                 )}
               </div>
@@ -256,7 +385,17 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
                   选择文件
                 </button>
                 {valChartPath && (
-                  <button className="ghost" style={{ padding: "2px 6px", fontSize: 11 }} onClick={() => setValChartPath("")}>
+                  <button
+                    className="ghost"
+                    style={{ padding: "2px 6px", fontSize: 11 }}
+                    onClick={() => {
+                      setValChartPath("");
+                      setValPreviewPath("");
+                      setValImgSize(null);
+                      setValCorners([]);
+                      setActiveSlot("train");
+                    }}
+                  >
                     清除
                   </button>
                 )}
@@ -264,7 +403,7 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
             </div>
             <div className="row" style={{ gap: 8, marginTop: 4, alignItems: "center" }}>
               <span className="muted mono" style={{ fontSize: 11, flex: 1, overflow: "hidden", textOverflow: "ellipsis" }}>
-                {valChartPath ? valChartPath.split("/").pop() : "可选：另拍一张 0 EV 或 ±1 EV 独立帧"}
+                {valChartPath ? valChartPath.split("/").pop() : "可选：另拍一张 0 EV 或 ±1 EV 独立帧（需独立标 4 角）"}
               </span>
               {valChartPath && (
                 <label className="row muted" style={{ fontSize: 11, gap: 4 }}>
@@ -282,7 +421,7 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
           </div>
         </div>
 
-        <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+        <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
           <label className="row muted" style={{ fontSize: 12, gap: 5 }}>
             <span>官方色卡版次：</span>
             <select value={refId} onChange={(e) => setRefId(e.target.value)} style={{ fontSize: 12, padding: "3px 6px" }}>
@@ -304,6 +443,34 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
               <option value="matrix3x3">matrix3x3（仿射 3×3 矩阵）</option>
             </select>
           </label>
+          <label className="row muted" style={{ fontSize: 12, gap: 5, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={flipHorizontal}
+              disabled={loadingPreview}
+              onChange={(e) => applyOrientationChange(e.target.checked, rotationDeg)}
+            />
+            <FlipHorizontal2 size={12} />
+            <span>水平镜像（药膜面朝上）</span>
+          </label>
+          <label className="row muted" style={{ fontSize: 12, gap: 5 }}>
+            <RotateCw size={12} />
+            <span>旋转：</span>
+            <select
+              value={rotationDeg}
+              disabled={loadingPreview}
+              onChange={(e) => applyOrientationChange(flipHorizontal, Number(e.target.value) as 0 | 90 | 180 | 270)}
+              style={{ fontSize: 12, padding: "3px 6px" }}
+            >
+              <option value={0}>0°</option>
+              <option value={90}>90°</option>
+              <option value={180}>180°</option>
+              <option value={270}>270°</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
           <label className="row muted" style={{ fontSize: 12, gap: 5 }}>
             <span>胶卷：</span>
             <input value={filmStock} onChange={(e) => setFilmStock(e.target.value)} style={{ width: 120, fontSize: 12, padding: "3px 6px" }} />
@@ -322,29 +489,58 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
           </label>
         </div>
 
-        {/* Interactive 4-Corner Canvas */}
+        {/* Interactive 4-Corner Canvas with Train / Validation Tabs */}
         <div className="note-box" style={{ padding: 10 }}>
-          <div className="spread" style={{ marginBottom: 6 }}>
-            <span style={{ fontSize: 12, fontWeight: 600 }}>
-              <Crosshair size={13} style={{ verticalAlign: "-2px", marginRight: 4 }} />
-              {corners.length < 4
-                ? `请点击第 ${corners.length + 1}/4 个角点：${CORNER_LABELS[corners.length]}`
-                : "✓ 已标定全部 4 个角点，请核对下方 24 块绿色采样框是否居中无压边"}
-            </span>
-            <button className="ghost" style={{ padding: "2px 8px", fontSize: 11.5 }} onClick={() => setCorners([])} disabled={corners.length === 0}>
+          <div className="spread" style={{ marginBottom: 6, flexWrap: "wrap", gap: 6 }}>
+            <div className="row" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className={activeSlot === "train" ? "accent" : "ghost"}
+                style={{ padding: "2px 8px", fontSize: 11.5 }}
+                onClick={() => setActiveSlot("train")}
+              >
+                训练色卡 (0 EV) · {trainCorners.length}/4
+              </button>
+              {valChartPath && (
+                <button
+                  type="button"
+                  className={activeSlot === "val" ? "accent" : "ghost"}
+                  style={{ padding: "2px 8px", fontSize: 11.5 }}
+                  onClick={() => {
+                    setActiveSlot("val");
+                    if (!valPreviewPath) loadSlotPreview("val", valChartPath);
+                  }}
+                >
+                  独立验证色卡 · {valCorners.length}/4
+                </button>
+              )}
+            </div>
+            <button
+              className="ghost"
+              style={{ padding: "2px 8px", fontSize: 11.5 }}
+              onClick={() => setCurCorners([])}
+              disabled={curCorners.length === 0}
+            >
               <RotateCcw size={12} />
-              重选角点
+              重选当前帧角点
             </button>
           </div>
 
-          {previewUrl && imgSize ? (
+          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
+            <Crosshair size={13} style={{ verticalAlign: "-2px", marginRight: 4 }} />
+            {curCorners.length < 4
+              ? `【${activeSlot === "train" ? "训练帧" : "独立验证帧"}】请点击第 ${curCorners.length + 1}/4 个角点：${CORNER_LABELS[curCorners.length]}`
+              : `✓ 【${activeSlot === "train" ? "训练帧" : "独立验证帧"}】已标定全部 4 个角点，请核对 24 块单应投影采样框与 #1深肤/#19白/#24黑 位置`}
+          </div>
+
+          {previewUrl && curImgSize ? (
             <div
               onClick={handleCanvasClick}
               style={{
                 position: "relative",
                 display: "inline-block",
                 maxWidth: "100%",
-                cursor: corners.length < 4 ? "crosshair" : "default",
+                cursor: curCorners.length < 4 ? "crosshair" : "default",
                 userSelect: "none",
               }}
             >
@@ -359,23 +555,40 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
                 preserveAspectRatio="none"
                 style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}
               >
-                {corners.length >= 2 && (
+                {curCorners.length >= 2 && (
                   <polygon
-                    points={corners.map(([x, y]) => `${(x / imgSize[0]) * 100},${(y / imgSize[1]) * 100}`).join(" ")}
+                    points={curCorners.map(([x, y]) => `${(x / curImgSize[0]) * 100},${(y / curImgSize[1]) * 100}`).join(" ")}
                     fill="none"
                     stroke="#38bdf8"
                     strokeWidth="0.45"
                   />
                 )}
-                {patchRects.map((pts, i) => (
-                  <polygon key={i} points={pts} fill="rgba(34,197,94,0.16)" stroke="#22c55e" strokeWidth="0.28" />
+                {patchOverlays.map((item) => (
+                  <g key={item.idx}>
+                    <polygon points={item.points} fill="rgba(34,197,94,0.16)" stroke="#22c55e" strokeWidth="0.28" />
+                    {item.tag && (
+                      <text
+                        x={item.cx}
+                        y={item.cy}
+                        fill="#ffffff"
+                        stroke="#000000"
+                        strokeWidth="0.16"
+                        fontSize="2.2"
+                        fontWeight="bold"
+                        textAnchor="middle"
+                        dominantBaseline="middle"
+                      >
+                        {item.tag}
+                      </text>
+                    )}
+                  </g>
                 ))}
-                {corners.map(([x, y], idx) => (
+                {curCorners.map(([x, y], idx) => (
                   <g key={idx}>
-                    <circle cx={(x / imgSize[0]) * 100} cy={(y / imgSize[1]) * 100} r="1.15" fill="#f59e0b" stroke="#000" strokeWidth="0.25" />
+                    <circle cx={(x / curImgSize[0]) * 100} cy={(y / curImgSize[1]) * 100} r="1.15" fill="#f59e0b" stroke="#000" strokeWidth="0.25" />
                     <text
-                      x={(x / imgSize[0]) * 100 + 1.5}
-                      y={(y / imgSize[1]) * 100 - 0.8}
+                      x={(x / curImgSize[0]) * 100 + 1.5}
+                      y={(y / curImgSize[1]) * 100 - 0.8}
                       fill="#fef08a"
                       fontSize="2.8"
                       fontWeight="bold"
@@ -388,7 +601,7 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
             </div>
           ) : (
             <div className="muted" style={{ padding: 28, textAlign: "center", fontSize: 12.5 }}>
-              请先在上方选择「0 EV 训练色卡线性 TIFF」并载入预览，再在图上顺时针点击色卡 4 个角点。
+              请先在上方选择「{activeSlot === "train" ? "0 EV 训练色卡线性 TIFF" : "独立验证色卡 TIFF"}」并载入预览，再顺时针点选 4 个角点。
             </div>
           )}
         </div>
@@ -436,7 +649,7 @@ export const ChartCalibrationModal: React.FC<ChartCalibrationModalProps> = ({
             <button className="ghost" onClick={onClose}>
               关闭
             </button>
-            <button className="primary" disabled={fitting || corners.length !== 4 || !basePath || !chartPath} onClick={runFit}>
+            <button className="primary" disabled={!canSubmit} onClick={runFit}>
               <Sparkles size={14} />
               {fitting ? "正在拟合与评测…" : "一键拟合标定并生成 ΔE₀₀ 报告"}
             </button>

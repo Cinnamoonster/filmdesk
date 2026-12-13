@@ -702,7 +702,10 @@ export default function App() {
               onOpenDarktable={async (styleXmp) => {
                 setErrorBanner("");
                 try {
-                  await clientRef.current?.openInDarktable(packet?.last_hdr_mosaic || packet?.last_mosaic, styleXmp);
+                  await clientRef.current?.openInDarktable(
+                    packet?.active_mosaic || packet?.last_hdr_mosaic || packet?.last_mosaic,
+                    styleXmp
+                  );
                 } catch (err) {
                   setErrorBanner(err instanceof Error ? err.message : String(err));
                 }
@@ -711,7 +714,7 @@ export default function App() {
                 setErrorBanner("");
                 try {
                   const res = await clientRef.current?.exportWithDarktable(
-                    packet?.last_hdr_mosaic || packet?.last_mosaic,
+                    packet?.active_mosaic || packet?.last_hdr_mosaic || packet?.last_mosaic,
                     styleXmp
                   );
                   if (res?.output) {
@@ -725,7 +728,7 @@ export default function App() {
                 setErrorBanner("");
                 try {
                   const res = await clientRef.current?.exportXdr(
-                    packet?.last_hdr_mosaic || packet?.last_mosaic,
+                    packet?.active_mosaic || packet?.last_hdr_mosaic || packet?.last_mosaic,
                     peakNits,
                     negative
                   );
@@ -794,6 +797,7 @@ export default function App() {
           defaultCameraModel={String(packet?.model?.model || "")}
           defaultBacklight={packet?.spectral_prior_backlight || "LED-B5"}
           defaultChartPath={packet?.active_mosaic || packet?.last_hdr_mosaic || packet?.last_mosaic || ""}
+          defaultFlipHorizontal={Boolean(packet?.flip_horizontal)}
           onClose={() => setChartWizardOpen(false)}
           onActivated={(res) => {
             setPreviewRev((n) => n + 1);

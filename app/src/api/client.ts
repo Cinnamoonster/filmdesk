@@ -341,15 +341,26 @@ export class FilmDeskClient {
     });
   }
 
-  async renderChartPreview(chartPath: string): Promise<{
+  async renderChartPreview(
+    chartPath: string,
+    options?: { slot?: "train" | "val"; flip_horizontal?: boolean; rotation_deg?: number }
+  ): Promise<{
     ok: boolean;
+    slot: "train" | "val";
     preview_path: string;
     width: number;
     height: number;
+    flip_horizontal: boolean;
+    rotation_deg: number;
   }> {
     return this.request("/api/calibration/chart-preview", {
       method: "POST",
-      body: JSON.stringify({ chart_path: chartPath }),
+      body: JSON.stringify({
+        chart_path: chartPath,
+        slot: options?.slot ?? "train",
+        flip_horizontal: Boolean(options?.flip_horizontal),
+        rotation_deg: options?.rotation_deg ?? 0,
+      }),
     });
   }
 
@@ -366,6 +377,8 @@ export class FilmDeskClient {
     camera_model?: string;
     scene_illuminant?: string;
     scan_backlight?: string;
+    flip_horizontal?: boolean;
+    rotation_deg?: number;
     output_path?: string | null;
     activate?: boolean;
   }): Promise<ChartFitResponse> {

@@ -78,13 +78,15 @@ PYTHONPATH=. .venv/bin/python main.py evaluate \
   --ev 1.0
 ```
 
-传入 `--ev 1.0` 时，评测器会同时输出「固定输出原始 $\Delta E_{00}$」以及「在截断到 `[0, 1]` 之前按 $2^{1.0}$ 曝光差归一后的 $\Delta E_{00}$」和越界色块数，避免将刻意改变的曝光量误判为模型色差。
+传入 `--ev 1.0` 时，评测器会同时输出「固定输出原始 $\Delta E_{00}$」以及「在截断到 `[0, 1]` 之前按 $2^{1.0}$ 曝光差归一后的 $\Delta E_{00}$」和越界色块数，避免将刻意改变的曝光量误判为模型色差。省略 `--ref` 时会自动恢复训练时保存在 `.filmdesk_calib.json` 中的参考表；如评测文件与训练文件 SHA-256 相同，结果会显式标注 `evaluation_scope: "train_replay"`。
+
+> **跨卷复用标定的片基边界**：跨卷加载已有 `.filmdesk_calib.json` 并测得本卷实测片基时，引擎会对比三通道比值离散度：仅当离散度 $\le 3\%$（确认属于纯线性翻拍光强/快门缩放）时才按本卷片基归一；若通道比偏移超过 $3\%$（灯板光谱、乳剂批次或冲洗条件变化），将保留原标定片基并给出告警，建议先用色卡验证或重新标定。
 
 ### 3.3 在桌面端与 Python 中使用实测标定配置
 
-- **桌面端**：在步骤「③ 后期与 XDR」中点击 **「加载 `.filmdesk_calib.json`」**，实时预览与 SDR 16-bit TIFF / JPEG 导出将自动切换为 `calibrated` 引擎，并与 Python 直接调用逐像素一致；
-- **Python**：调用 `density_engine.grade_with_density_engine(..., calibration_profile="c400_5d2.filmdesk_calib.json")`；
-- 每次出片会在旁自动写入独立配方 `<output_filename>.recipe.json`（含输入文件 SHA-256、标定文件 SHA-256 与权重，同名 TIFF 与 JPEG 互不覆盖）。
+- **桌面端**：在步骤「③ 后期与 XDR」中点击 **「加载 `.filmdesk_calib.json`」** 或使用「4角色卡标定」向导（支持训练帧与独立验证帧分开标注 4 角、3×3 透视单应网格与水平镜像/旋转对齐），实时预览会立即重算，SDR 16-bit TIFF / JPEG 导出自动切换为 `calibrated` 引擎；启用 SDR 实测标定时，自动 HDR 拼接会保留 32-bit 线性 HDR 母版并跳过未标定的经验 PQ 导出。
+- **Python**：调用 `density_engine.grade_with_density_engine(..., calibration_profile="c400_5d2.filmdesk_calib.json", locked_dmin=...)`；
+- 每次出片会在旁自动写入独立配方 `<output_filename>.recipe.json`（含输入文件 SHA-256、标定文件 SHA-256、`calibration_dmin`/`current_roll_dmin`/`effective_dmin` 与翻拍绑定记录，同名 TIFF 与 JPEG 互不覆盖）。
 
 ---
 

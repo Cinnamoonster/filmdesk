@@ -61,14 +61,16 @@ def main() -> int:
     p_cal.add_argument("--chart", type=Path, required=True, help="ColorChecker 24 色卡线性 TIFF")
     p_cal.add_argument("--corners", required=True, help="色卡四角点坐标 'x0,y0;x1,y1;x2,y2;x3,y3'（顺时针左上起）")
     p_cal.add_argument("--val-chart", type=Path, default=None, help="可选：独立验证色卡线性 TIFF（不可与 --chart 相同）")
-    p_cal.add_argument("--val-corners", default="", help="可选：独立验证色卡四角点坐标")
+    p_cal.add_argument("--val-corners", default="", help="独立验证色卡四角点坐标（提供 --val-chart 时建议明确指定）")
     p_cal.add_argument("--val-ev", type=float, default=0.0, help="独立验证色卡相对训练色卡的胶片曝光差（如 +1.0 / -1.0 EV）")
+    p_cal.add_argument("--flip-horizontal", action="store_true", help="按水平镜像（药膜面朝上）方向统一采样色卡")
+    p_cal.add_argument("--rotation-deg", type=int, choices=[0, 90, 180, 270], default=0, help="色卡顺时针旋转角度（0/90/180/270）")
     p_cal.add_argument("--ref", default=None, help="可选：色卡参考表 ID（cc24_after2014 / cc24_before2014 / builtin_srgb_nominal_d65）或本地 JSON/CGATS 文件路径")
     p_cal.add_argument("--model", choices=["matrix3x3", "poly2"], default="poly2")
     p_cal.add_argument("--film", default="", help="胶卷型号标注（如 Fujifilm C400）")
     p_cal.add_argument("--camera", default="", help="翻拍相机标注（如 Canon EOS 5D Mark II）")
     p_cal.add_argument("--scene-light", default="", help="胶片拍摄色卡时的现场照明光源（如 D55 日光 / 5000K）")
-    p_cal.add_argument("--scan-light", default="", help="数码翻拍透射灯板光源（如 CRI95 白光 LED）")
+    p_cal.add_argument("--scan-light", default="", help="数码翻拍透射灯板光源（如 LED-B5 6500K）")
     p_cal.add_argument("--light", default="", help="--scan-light 的兼容别名")
     p_cal.add_argument("--out", type=Path, required=True, help="输出 .filmdesk_calib.json 路径")
 
@@ -76,8 +78,11 @@ def main() -> int:
     p_eval.add_argument("--calib", type=Path, required=True, help="标定文件 .filmdesk_calib.json 路径")
     p_eval.add_argument("--chart", type=Path, required=True, help="待评测色卡线性 TIFF")
     p_eval.add_argument("--corners", required=True, help="色卡四角点坐标 'x0,y0;x1,y1;x2,y2;x3,y3'")
+    p_eval.add_argument("--base", type=Path, default=None, help="可选：当前卷实测空白片基线性 TIFF（按纯线性增益容差校验后归一）")
     p_eval.add_argument("--ev", type=float, default=0.0, help="待评测色卡相对标定基准的已知胶片曝光差（EV）")
-    p_eval.add_argument("--ref", default=None, help="可选：色卡参考表 ID（cc24_after2014 / cc24_before2014）或本地 JSON/CGATS 文件路径")
+    p_eval.add_argument("--flip-horizontal", action="store_true", help="按水平镜像方向采样色卡")
+    p_eval.add_argument("--rotation-deg", type=int, choices=[0, 90, 180, 270], default=0, help="色卡顺时针旋转角度")
+    p_eval.add_argument("--ref", default=None, help="可选：覆盖标定文件内嵌参考表；省略时自动恢复训练所用参考表")
 
     sub.add_parser("list-priors", help="列出内置的 52 款相机光谱灵敏度（Apache-2.0）、8 种标准光源与 3 套 ColorChecker 参考表")
 
@@ -166,7 +171,12 @@ def main() -> int:
 
         ref = load_colorchecker_reference(args.ref)
         base_info = sample_film_base_roi(args.base)
-        train_patches, _ = sample_colorchecker_patches(args.chart, parse_corners_str(args.corners))
+        train_patches, _ = sample_colorchecker_patches(
+            args.chart,
+            parse_corners_str(args.corners),
+            flip_horizontal=bool(args.flip_horizontal),
+            rotation_deg=int(args.rotation_deg),
+        )
         profile = fit_calibration_profile(
             train_patches,
             base_info["dmin"],
@@ -176,6 +186,11 @@ def main() -> int:
             scene_illuminant=args.scene_light,
             scan_backlight=args.scan_light or args.light,
             reference=ref,
+            capture_conditions={
+                "base_source": str(Path(args.base).expanduser().resolve()),
+                "flip_horizontal": bool(args.flip_horizontal),
+                "rotation_deg": int(args.rotation_deg),
+            },
         )
         profile["inputs"] = {
             "base_sha256": file_sha256(args.base),
@@ -185,8 +200,18 @@ def main() -> int:
         train_eval = evaluate_calibration_patches(train_patches, profile, reference=ref)
         val_eval = None
         if args.val_chart is not None:
+            if not args.val_corners:
+                print(
+                    "警告：已指定 --val-chart 但未提供 --val-corners，正在沿用训练角点；手推翻拍建议为验证帧单独标注 --val-corners。",
+                    file=sys.stderr,
+                )
             val_corners = parse_corners_str(args.val_corners or args.corners)
-            val_patches, _ = sample_colorchecker_patches(args.val_chart, val_corners)
+            val_patches, _ = sample_colorchecker_patches(
+                args.val_chart,
+                val_corners,
+                flip_horizontal=bool(args.flip_horizontal),
+                rotation_deg=int(args.rotation_deg),
+            )
             val_eval = evaluate_calibration_patches(
                 val_patches,
                 profile,
@@ -216,22 +241,42 @@ def main() -> int:
     if args.command == "evaluate":
         from filmdesk_engine.color.calibration import (
             evaluate_calibration_patches,
+            file_sha256,
             load_calibration_profile,
             parse_corners_str,
             sample_colorchecker_patches,
+            sample_film_base_roi,
         )
         from filmdesk_engine.color.colorimetry import load_colorchecker_reference
 
         profile = load_calibration_profile(args.calib)
-        ref = load_colorchecker_reference(args.ref)
-        patches, _ = sample_colorchecker_patches(args.chart, parse_corners_str(args.corners))
+        ref = load_colorchecker_reference(args.ref) if args.ref is not None else None
+        roll_dmin = sample_film_base_roi(args.base)["dmin"] if args.base is not None else None
+        patches, _ = sample_colorchecker_patches(
+            args.chart,
+            parse_corners_str(args.corners),
+            flip_horizontal=bool(args.flip_horizontal),
+            rotation_deg=int(args.rotation_deg),
+        )
         result = evaluate_calibration_patches(
             patches,
             profile,
             exposure_ev_offset=args.ev,
             exposure_source="recorded",
             reference=ref,
+            current_roll_dmin=roll_dmin,
         )
+        chart_hash = file_sha256(args.chart)
+        train_hash = str((profile.get("inputs") or {}).get("train_chart_sha256") or "")
+        result["chart_sha256"] = chart_hash
+        if train_hash and chart_hash == train_hash:
+            result["evaluation_scope"] = "train_replay"
+            result["warning"] = (
+                "待评测色卡与训练色卡文件内容完全一致（SHA-256 相同），"
+                "本结果仅代表训练回放自检，不可作为独立验证精度。"
+            )
+        else:
+            result["evaluation_scope"] = "independent_file"
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
 

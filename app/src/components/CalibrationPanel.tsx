@@ -189,12 +189,12 @@ export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
               style={{ fontSize: 12, padding: "3px 6px" }}
             >
               {(priors?.illuminants || [
-                { id: "LED-B5", label: "CIE LED-B5 (6500K 高显指白光 LED)" },
-                { id: "LED-B3", label: "CIE LED-B3 (4000K 中性白 LED)" },
-                { id: "LED-B1", label: "CIE LED-B1 (2700K 暖白 LED)" },
-                { id: "LED-RGB1", label: "CIE LED-RGB1 (三基色 RGB LED)" },
-                { id: "D65", label: "CIE D65 标准日光" },
-                { id: "A", label: "CIE A 钨丝灯" },
+                { id: "LED-B5", label: "CIE LED-B5 (日光荧光粉 LED ~6598K, Ra ≈ 80.3)" },
+                { id: "LED-B3", label: "CIE LED-B3 (中性白 LED ~4103K)" },
+                { id: "LED-B1", label: "CIE LED-B1 (暖白 LED ~2733K)" },
+                { id: "LED-RGB1", label: "CIE LED-RGB1 (单次三峰 RGB LED ~2840K, Ra ≈ 57.4)" },
+                { id: "D65", label: "CIE D65 标准日光 (6504K)" },
+                { id: "A", label: "CIE A 钨丝灯 (2856K)" },
               ]).map((ill) => (
                 <option key={ill.id} value={ill.id}>
                   {ill.id} · {ill.label}
@@ -220,9 +220,19 @@ export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
               </select>
             </label>
           )}
-          {diag?.blue_loss_ev != null && (
-            <span className="badge mono" style={{ fontSize: 11 }}>
-              理论片基蓝通道衰减：-{diag.blue_loss_ev.toFixed(2)} EV
+          {diag?.base_blue_transmission_loss_ev != null && (
+            <span className="badge mono" style={{ fontSize: 11 }} title="相对空灯板的理论片基蓝光透射损失 log2(B_empty / B_film)">
+              空灯板蓝光损失：-{diag.base_blue_transmission_loss_ev.toFixed(2)} EV
+            </span>
+          )}
+          {diag?.blue_vs_max_channel_ev != null && (
+            <span className="badge mono" style={{ fontSize: 11 }} title="穿片后最强通道与蓝通道比值 log2(max(RGB_film) / B_film)">
+              穿片强/蓝比：{diag.blue_vs_max_channel_ev.toFixed(2)} EV
+            </span>
+          )}
+          {diag?.blue_vs_red_ev != null && (
+            <span className="badge mono" style={{ fontSize: 11 }} title="穿片后红通道与蓝通道比值 log2(R_film / B_film)">
+              穿片红/蓝比：{diag.blue_vs_red_ev.toFixed(2)} EV
             </span>
           )}
         </div>

@@ -61,8 +61,54 @@ def _norm_key(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", text.lower())
 
 
+_CAMERA_ALIASES: dict[str, str] = {
+    "5d2": "Canon_EOS_5D_Mark_II",
+    "eos5d2": "Canon_EOS_5D_Mark_II",
+    "canon5d2": "Canon_EOS_5D_Mark_II",
+    "canoneos5d2": "Canon_EOS_5D_Mark_II",
+    "5dii": "Canon_EOS_5D_Mark_II",
+    "5dmk2": "Canon_EOS_5D_Mark_II",
+    "5dmkii": "Canon_EOS_5D_Mark_II",
+    "canoneos5dmk2": "Canon_EOS_5D_Mark_II",
+    "canoneos5dmkii": "Canon_EOS_5D_Mark_II",
+    "5d3": "Canon_EOS_5D_Mark_III",
+    "eos5d3": "Canon_EOS_5D_Mark_III",
+    "canon5d3": "Canon_EOS_5D_Mark_III",
+    "canoneos5d3": "Canon_EOS_5D_Mark_III",
+    "5dmk3": "Canon_EOS_5D_Mark_III",
+    "5dmkiii": "Canon_EOS_5D_Mark_III",
+    "5d4": "Canon_EOS_5D_Mark_IV",
+    "eos5d4": "Canon_EOS_5D_Mark_IV",
+    "canon5d4": "Canon_EOS_5D_Mark_IV",
+    "canoneos5d4": "Canon_EOS_5D_Mark_IV",
+    "5dmk4": "Canon_EOS_5D_Mark_IV",
+    "5dmkiv": "Canon_EOS_5D_Mark_IV",
+    "canoneosr5markii": "Canon_EOS_R5m2",
+    "canoneosr5ii": "Canon_EOS_R5m2",
+    "canoneosr6markii": "Canon_EOS_R6m2",
+    "canoneosr6ii": "Canon_EOS_R6m2",
+    "sonya7iii": "Sony_ILCE-7M3",
+    "sonya7m3": "Sony_ILCE-7M3",
+    "sonya7iv": "Sony_ILCE-7M4",
+    "sonya7m4": "Sony_ILCE-7M4",
+    "sonya7rii": "Sony_ILCE-7RM2",
+    "sonya7riii": "Sony_ILCE-7RM3",
+    "sonya7riv": "Sony_ILCE-7RM4",
+    "sonya7sii": "Sony_ILCE-7SM2",
+    "sonya7siii": "Sony_ILCE-7SM3",
+    "sonya7cii": "Sony_ILCE-7CM2",
+    "sonya6400": "Sony_ILCE-6400",
+    "sonya9": "Sony_ILCE-9",
+}
+
+
 def match_camera_ssf(query: str) -> str | None:
-    """Match a camera model string (e.g. 'Canon EOS 5D Mark II' or 'Nikon D850') to a bundled SSF ID."""
+    """Strictly match a camera model string to a bundled SSF ID without false-positive substring hits.
+
+    Avoids ambiguous prefix/substring fallbacks (e.g. 'Canon EOS R50' must NOT match 'Canon_EOS_R5',
+    'Nikon D80' must NOT match 'Nikon_D800E', and 'Canon EOS 5D2' maps to 'Canon_EOS_5D_Mark_II'
+    rather than original 'Canon_EOS_5D').
+    """
     if not query or not query.strip():
         return None
     bundle = _load_camera_ssf_bundle()
@@ -72,20 +118,23 @@ def match_camera_ssf(query: str) -> str | None:
     q = _norm_key(query)
     if not q:
         return None
+    if q in _CAMERA_ALIASES and _CAMERA_ALIASES[q] in cameras:
+        return _CAMERA_ALIASES[q]
     # Exact normalized match on id, manufacturer+model, or model
     for cid, entry in cameras.items():
         full = f"{entry.get('manufacturer', '')} {entry.get('model', '')}"
         if q in (_norm_key(cid), _norm_key(full), _norm_key(entry.get("model", ""))):
             return cid
-    # Substring fallback (prefer longest match)
-    matches = []
-    for cid, entry in cameras.items():
-        full = _norm_key(f"{entry.get('manufacturer', '')} {entry.get('model', '')}")
-        if q in full or full in q:
-            matches.append((len(full), cid))
-    if matches:
-        matches.sort(reverse=True)
-        return matches[0][1]
+    # Try stripping common corporate suffixes (e.g. "Canon Inc. EOS 5D Mark II")
+    cleaned = re.sub(r"\b(inc|corp|corporation|co|ltd|imaging)\b", " ", query.lower())
+    qc = _norm_key(cleaned)
+    if qc and qc != q:
+        if qc in _CAMERA_ALIASES and _CAMERA_ALIASES[qc] in cameras:
+            return _CAMERA_ALIASES[qc]
+        for cid, entry in cameras.items():
+            full = f"{entry.get('manufacturer', '')} {entry.get('model', '')}"
+            if qc in (_norm_key(cid), _norm_key(full), _norm_key(entry.get("model", ""))):
+                return cid
     return None
 
 
@@ -118,13 +167,26 @@ def _generic_c41_dye_basis(wavelengths_nm: np.ndarray) -> tuple[np.ndarray, np.n
 def compute_spectral_unmix_prior(
     camera_query: str,
     backlight_id: str = "LED-B5",
+    *,
+    method: str = "row_normalized",
+    strength: float = 1.0,
 ) -> dict[str, Any]:
     """Compute a camera-and-backlight-specific theoretical 3x3 density unmixing matrix.
 
     Integrates L(lambda) * S_k(lambda) * 10^{-D(lambda)} over a 5x5x5 dye-concentration grid,
-    fits the linear integral-to-analytical density inverse, and row-normalizes to sum strictly
-    to 1.0 so neutral densities (D_R == D_G == D_B) remain invariant.
+    fits the linear integral-to-analytical density inverse, and ensures row sums strictly equal
+    1.0 so neutral densities (D_R == D_G == D_B) remain invariant.
+
+    Args:
+        method:
+            - "row_normalized" (default): unconstrained least squares followed by row-sum
+              normalization (better robustness under default damped strength 0.35).
+            - "constrained_ls" (experimental): closed-form KKT least squares with M @ 1 = 1
+              enforced directly during fitting.
+        strength: Optional damping strength in [0, 1] used to also report `blended_rms_d`.
     """
+    if method not in ("row_normalized", "constrained_ls"):
+        raise ValueError(f"不支持的拟合方式：{method}（可选：row_normalized / constrained_ls）")
     cam_id = match_camera_ssf(camera_query)
     if cam_id is None:
         raise ValueError(f"未在内置 52 款相机光谱库中找到匹配机身：{camera_query}")
@@ -160,15 +222,29 @@ def compute_spectral_unmix_prior(
     obs_rgb = trans @ w_base  # (124, 3)
     dens_obs = -np.log10(np.clip(obs_rgb / base_rgb[None, :], 1e-8, 2.0))  # (124, 3)
 
-    # Solve dens_obs @ M^T ≈ c_mat (no intercept, since D=0 => c=0)
-    m_t, _, _, _ = np.linalg.lstsq(dens_obs, c_mat, rcond=None)
-    pred_c = dens_obs @ m_t
-    nonlin_rms = float(np.sqrt(np.mean(np.square(pred_c - c_mat))))
+    # Unconstrained least squares: dens_obs @ M^T ≈ c_mat (no intercept, since D=0 => c=0)
+    m_t_ls, _, _, _ = np.linalg.lstsq(dens_obs, c_mat, rcond=None)
+    raw_ls_rms = float(np.sqrt(np.mean(np.square(dens_obs @ m_t_ls - c_mat))))
 
-    # Row-normalize M so neutral density vector [1, 1, 1] maps strictly to [1, 1, 1]
-    mat = m_t.T.copy()
-    row_sums = np.sum(mat, axis=1, keepdims=True)
-    mat = mat / np.where(np.abs(row_sums) > 1e-9, row_sums, 1.0)
+    if method == "constrained_ls":
+        # Exact KKT solution for min ||D w - c||^2 s.t. 1^T w = 1 per dye column
+        gram = dens_obs.T @ dens_obs
+        ones = np.ones((3, 1), dtype=np.float64)
+        g_inv_ones = np.linalg.solve(gram, ones)  # (3, 1)
+        denom = float((ones.T @ g_inv_ones)[0, 0])
+        col_sums = np.sum(m_t_ls, axis=0, keepdims=True)  # (1, 3)
+        m_t = m_t_ls + g_inv_ones @ ((1.0 - col_sums) / denom)
+        mat = m_t.T.copy()
+    else:
+        # Row-normalize M so neutral density vector [1, 1, 1] maps strictly to [1, 1, 1]
+        mat = m_t_ls.T.copy()
+        row_sums = np.sum(mat, axis=1, keepdims=True)
+        mat = mat / np.where(np.abs(row_sums) > 1e-9, row_sums, 1.0)
+
+    returned_rms = float(np.sqrt(np.mean(np.square(dens_obs @ mat.T - c_mat))))
+    alpha = float(np.clip(float(strength), 0.0, 1.0))
+    blended_arr = np.asarray(blend_unmix_matrix(mat, alpha), dtype=np.float64)
+    blended_rms = float(np.sqrt(np.mean(np.square(dens_obs @ blended_arr.T - c_mat))))
 
     off_diag = mat - np.diag(np.diag(mat))
     off_diag_energy = float(np.linalg.norm(off_diag, ord="fro"))
@@ -176,6 +252,7 @@ def compute_spectral_unmix_prior(
     return {
         "kind": "theoretical_prior",
         "calibrated_on_real_film": False,
+        "fit_method": method,
         "camera_id": cam_id,
         "camera_label": f"{cam_entry.get('manufacturer', '')} {cam_entry.get('model', '')}".strip(),
         "camera_source": f"{cam_bundle['source']} ({cam_entry.get('document_creator', '')}, {cam_entry.get('license', 'Apache-2.0')})",
@@ -186,7 +263,10 @@ def compute_spectral_unmix_prior(
         "density_matrix": [[round(float(v), 5) for v in row] for row in mat.tolist()],
         "row_sums": [round(float(x), 6) for x in np.sum(mat, axis=1).tolist()],
         "off_diagonal_energy": round(off_diag_energy, 5),
-        "nonlinearity_rms_d": round(nonlin_rms, 5),
+        "raw_ls_rms_d": round(raw_ls_rms, 5),
+        "nonlinearity_rms_d": round(returned_rms, 5),
+        "blended_strength": round(alpha, 4),
+        "blended_rms_d": round(blended_rms, 5),
     }
 
 
@@ -209,7 +289,7 @@ def compute_optical_diagnostics(
     camera_query: str | None,
     backlight_id: str = "LED-B5",
 ) -> dict[str, Any]:
-    """Estimate theoretical unexposed orange-mask R:G:B ratio and blue-channel EV attenuation."""
+    """Estimate theoretical unexposed orange-mask R:G:B ratios and separated blue-channel EV metrics."""
     ill_bundle = _load_illuminant_bundle()
     if backlight_id not in ill_bundle["illuminants"]:
         backlight_id = "LED-B5"
@@ -222,6 +302,9 @@ def compute_optical_diagnostics(
             "backlight_id": backlight_id,
             "backlight_label": ill_entry["label"],
             "base_rgb_ratio": None,
+            "blue_vs_red_ev": None,
+            "blue_vs_max_channel_ev": None,
+            "base_blue_transmission_loss_ev": None,
             "blue_loss_ev": None,
             "advice": "当前机身尚未命中内置 52 款相机光谱库，可手动选择相近传感器型号或继续使用默认密度引擎。",
         }
@@ -232,24 +315,30 @@ def compute_optical_diagnostics(
     ssf = np.maximum(np.asarray(cam_entry["rgb"], dtype=np.float64), 0.0)
     spd = np.maximum(np.asarray(ill_entry["spd"], dtype=np.float64), 0.0)
     _, d_base = _generic_c41_dye_basis(wl)
+    empty_rgb = np.sum(spd[:, None] * ssf, axis=0)
     base_rgb = np.sum((spd[:, None] * ssf) * np.power(10.0, -d_base[:, None]), axis=0)
-    r_val = max(float(base_rgb[0]), 1e-12)
-    ratio = [round(float(base_rgb[c] / r_val), 4) for c in range(3)]
-    blue_loss_ev = float(np.log2(r_val / max(float(base_rgb[2]), 1e-12)))
 
-    if blue_loss_ev >= 2.8:
+    r_val = max(float(base_rgb[0]), 1e-12)
+    b_val = max(float(base_rgb[2]), 1e-12)
+    max_val = max(float(np.max(base_rgb)), 1e-12)
+    empty_b = max(float(empty_rgb[2]), 1e-12)
+
+    ratio = [round(float(base_rgb[c] / r_val), 4) for c in range(3)]
+    blue_vs_red_ev = float(np.log2(r_val / b_val))
+    blue_vs_max_ev = float(np.log2(max_val / b_val))
+    base_blue_loss_ev = float(np.log2(empty_b / b_val))
+
+    if blue_vs_max_ev >= 2.2:
         advice = (
-            f"当前灯板 {backlight_id} 偏暖，透过橙色片基后蓝通道理论衰减约 {blue_loss_ev:.2f} EV（暗部易噪）；"
-            "建议改用高显指日光白光灯板（LED-B5 6500K）或开启 HDR 3 档包围补偿蓝通道动态范围。"
-        )
-    elif blue_loss_ev >= 2.0:
-        advice = (
-            f"当前灯板 {backlight_id} 下蓝通道理论衰减约 {blue_loss_ev:.2f} EV，属于白光翻拍正常范围；"
-            "建议保持 ETTR 测光并固定本卷快门与片基。"
+            f"当前标准光源 {backlight_id} 偏暖：穿片蓝通道相对最强通道低 {blue_vs_max_ev:.2f} EV"
+            f"（相对空灯板蓝光透射损失 {base_blue_loss_ev:.2f} EV），暗部易噪；"
+            "建议改用日光色温白光灯板或开启 HDR 3 档包围，实际翻拍请以同曝光未削波 RAW 通道余量为准。"
         )
     else:
         advice = (
-            f"当前灯板 {backlight_id} 对蓝通道友好（理论衰减仅 {blue_loss_ev:.2f} EV），有利于保留橙色片基下的蓝层信噪比。"
+            f"理论估算（通用片基）：相对空灯板蓝光损失 {base_blue_loss_ev:.2f} EV，"
+            f"穿片红/蓝比 {blue_vs_red_ev:.2f} EV，最强通道/蓝比 {blue_vs_max_ev:.2f} EV；"
+            "实际曝光请以同曝光未削波实拍 RAW 的 Bayer 通道余量为准。"
         )
 
     return {
@@ -258,6 +347,9 @@ def compute_optical_diagnostics(
         "backlight_id": backlight_id,
         "backlight_label": ill_entry["label"],
         "base_rgb_ratio": ratio,
-        "blue_loss_ev": round(blue_loss_ev, 3),
+        "blue_vs_red_ev": round(blue_vs_red_ev, 3),
+        "blue_vs_max_channel_ev": round(blue_vs_max_ev, 3),
+        "base_blue_transmission_loss_ev": round(base_blue_loss_ev, 3),
+        "blue_loss_ev": round(base_blue_loss_ev, 3),
         "advice": advice,
     }

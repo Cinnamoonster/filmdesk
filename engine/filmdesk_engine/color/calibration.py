@@ -32,11 +32,35 @@ from .colorimetry import (
     SKIN_PATCH_INDICES,
     ciede2000,
     load_colorchecker_reference,
+    reference_from_profile_dict,
     srgb_linear_to_lab,
 )
 
 CALIB_SCHEMA_VERSION = 2
 _RIDGE_GRID = (1e-5, 1e-4, 1e-3, 5e-3, 1e-2, 5e-2, 1e-1, 5e-1, 1.0)
+_BUILTIN_REF_IDS = ("cc24_after2014", "cc24_before2014", "builtin_srgb_nominal_d65")
+
+
+def apply_chart_orientation(
+    img: np.ndarray,
+    *,
+    flip_horizontal: bool = False,
+    rotation_deg: int = 0,
+) -> np.ndarray:
+    """Apply canonical clockwise rotation (0/90/180/270) followed by optional horizontal flip."""
+    rot = int(rotation_deg) % 360
+    if rot not in (0, 90, 180, 270):
+        raise ValueError(f"rotation_deg 仅支持 0 / 90 / 180 / 270，收到：{rotation_deg}")
+    out = img
+    if rot == 90:
+        out = cv.rotate(out, cv.ROTATE_90_CLOCKWISE)
+    elif rot == 180:
+        out = cv.rotate(out, cv.ROTATE_180)
+    elif rot == 270:
+        out = cv.rotate(out, cv.ROTATE_90_COUNTERCLOCKWISE)
+    if flip_horizontal:
+        out = out[:, ::-1]
+    return np.ascontiguousarray(out)
 
 
 def file_sha256(path: str | Path) -> str:
@@ -154,25 +178,86 @@ def _validate_chart_corners(pts: np.ndarray, img_w: int, img_h: int) -> None:
         raise ValueError("色卡标定区域面积过小（低于画面 0.5%），请核对角点坐标。")
 
 
+def validate_colorchecker_samples(medians: np.ndarray, stds: np.ndarray) -> None:
+    """Validate that sampled 24 patches represent a real, properly oriented negative ColorChecker.
+
+    Checks per-channel dynamic range across patches (rejects uniform blank orange frames),
+    grey-ramp monotonicity (#19 White densest -> #24 Black clearest), intra-patch uniformity,
+    and clipped/dead patch counts.
+    """
+    med = np.asarray(medians, dtype=np.float64)
+    sd = np.asarray(stds, dtype=np.float64)
+    if med.shape != (24, 3) or sd.shape != (24, 3):
+        raise ValueError("采样结果尺寸必须为 24×3。")
+    if not np.isfinite(med).all() or not np.isfinite(sd).all():
+        raise ValueError("色块采样含无效 NaN/Inf 数值。")
+
+    # 1. Per-channel cross-patch dynamic range (catches uniform orange film base where only R vs B differs)
+    ch_names = ("R", "G", "B")
+    for c in range(3):
+        ch = med[:, c]
+        span = float(np.ptp(ch))
+        scale = max(float(np.max(ch)), 1e-4)
+        if span < 5e-4 or span / scale < 0.02:
+            raise ValueError(
+                f"色卡校验失败：{ch_names[c]} 通道在 24 个色块间几乎无变化（跨度 {span:.5f}），"
+                "疑似空白片基或纯色画面，请确认所选文件包含真实 ColorChecker 24 色卡。"
+            )
+
+    # 2. Clipped / dead patch ratio check
+    clipped = int(np.sum(np.any(med >= 0.999, axis=1) | np.all(med <= 1e-5, axis=1)))
+    if clipped > 12:
+        raise ValueError(
+            f"色卡校验失败：有 {clipped}/24 个色块处于削波或全黑状态，无法可靠拟合标定模型。"
+        )
+
+    # 3. Grey-ramp (#19 White .. #24 Black, indices 18..23) monotonicity on a negative:
+    # White patch (#19) is densest (lowest transmission), Black patch (#24) is clearest (highest transmission).
+    grey_lum = med[18:24].mean(axis=1)
+    if grey_lum[5] <= grey_lum[0] * 1.15:
+        raise ValueError(
+            "色卡方向或内容校验失败：底行灰阶（#19 纯白 → #24 纯黑）透射亮度未呈负片递增趋势。"
+            "请检查是否开启了正确的「水平镜像（药膜面朝上）」/ 旋转，或角点是否从左上 #1 深肤色起顺时针点选。"
+        )
+    inc_steps = sum(1 for i in range(5) if grey_lum[i + 1] >= grey_lum[i] * 0.995)
+    if inc_steps < 4:
+        raise ValueError(
+            "色卡灰阶单调性校验失败（#19→#24 灰阶顺序异常），请检查四角定位框是否准确落入色块内部。"
+        )
+
+    # 4. Intra-patch uniformity (catches severe misalignment / non-chart textured photos)
+    rel_std = sd / np.maximum(med, 1e-4)
+    med_rel_std = float(np.median(rel_std))
+    if med_rel_std > 0.35:
+        raise ValueError(
+            f"色块内部离散度过高（中位相对标准差 {med_rel_std:.2f} > 0.35），"
+            "疑似采样框跨过边框或画面并非色卡，请重新核对四角位置。"
+        )
+
+
 def sample_colorchecker_patches(
     tif_path: str | Path,
     corners: list[tuple[float, float]] | np.ndarray,
     *,
     inner_margin: float = 0.25,
+    flip_horizontal: bool = False,
+    rotation_deg: int = 0,
+    validate_chart: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Sample 24 ColorChecker Classic patches (4 rows x 6 cols) via 4-corner perspective rectification.
 
-    Validates convex clockwise quadrilateral geometry, bounds, and minimum area before warping.
-
-    Returns:
-        patches_rgb: (24, 3) float64 median linear RGB per patch
-        patches_std: (24, 3) float64 per-channel std within each patch
+    Validates convex clockwise quadrilateral geometry, bounds, minimum area, and real ColorChecker
+    signal characteristics before returning patch medians and intra-patch stds.
     """
     if not (0.05 <= inner_margin <= 0.42):
         raise ValueError("inner_margin 必须在 [0.05, 0.42] 范围内。")
     pts = np.asarray(corners, dtype=np.float32)
 
-    img = _read_linear_float32(tif_path)
+    img = apply_chart_orientation(
+        _read_linear_float32(tif_path),
+        flip_horizontal=flip_horizontal,
+        rotation_deg=rotation_deg,
+    )
     h, w = img.shape[:2]
     _validate_chart_corners(pts, w, h)
 
@@ -197,7 +282,9 @@ def sample_colorchecker_patches(
             medians[idx] = np.median(patch, axis=0)
             stds[idx] = np.std(patch, axis=0)
             idx += 1
-    if float(np.max(medians) - np.min(medians)) < 1e-4:
+    if validate_chart:
+        validate_colorchecker_samples(medians, stds)
+    elif float(np.max(medians) - np.min(medians)) < 1e-4:
         raise ValueError("采样到的 24 个色块几乎无亮度差异，请检查色卡角点或输入图像。")
     return medians, stds
 
@@ -244,10 +331,84 @@ def _predict_linear_from_weights(dens: np.ndarray, weights: np.ndarray, model: s
     return np.clip(_predict_linear_unclipped(dens, weights, model), 0.0, 1.0)
 
 
-def _resolve_reference(reference: dict[str, Any] | str | Path | None) -> dict[str, Any]:
+def _resolve_reference(
+    reference: dict[str, Any] | str | Path | None,
+    profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if isinstance(reference, dict) and "ref_linear" in reference and "ref_lab_d65" in reference:
         return reference
+    if reference is None and isinstance(profile, dict):
+        restored = reference_from_profile_dict(profile.get("reference"))
+        if restored is not None:
+            return restored
     return load_colorchecker_reference(reference if not isinstance(reference, dict) else None)
+
+
+def resolve_calibration_dmin(
+    profile: dict[str, Any],
+    current_roll_dmin: list[float] | tuple[float, float, float] | np.ndarray | None = None,
+    *,
+    ratio_spread_tol: float = 0.03,
+) -> dict[str, Any]:
+    """Resolve effective Dmin for calibrated rendering while distinguishing linear gain vs spectral shift.
+
+    When `current_roll_dmin` is provided:
+    - Computes per-channel ratios r_c = B_roll,c / B_calib,c and spread = max(r)/min(r) - 1.
+    - If spread <= ratio_spread_tol (default 3%): confirms a pure linear digitization flux/gain
+      change (e.g. lamp brightness or shutter scaling) and normalizes using `current_roll_dmin`
+      so -log10(I/B) remains strictly invariant.
+    - If spread > ratio_spread_tol: preserves `calibration_dmin` and emits an explicit warning
+      because spectral/emulsion/processing shifts cannot be solved by scalar Dmin substitution.
+    """
+    calib_arr = np.asarray(profile["dmin"], dtype=np.float64)
+    calib_list = [round(float(x), 6) for x in calib_arr.tolist()]
+    if current_roll_dmin is None:
+        return {
+            "calibration_dmin": calib_list,
+            "current_roll_dmin": None,
+            "effective_dmin": calib_list,
+            "dmin_policy": "calibration_default",
+            "linear_gain_factor": 1.0,
+            "channel_ratio_spread": 0.0,
+            "warning": "",
+        }
+    roll_arr = np.asarray(current_roll_dmin, dtype=np.float64)
+    if roll_arr.shape != (3,) or not np.isfinite(roll_arr).all() or np.any(roll_arr <= 1e-5):
+        return {
+            "calibration_dmin": calib_list,
+            "current_roll_dmin": None,
+            "effective_dmin": calib_list,
+            "dmin_policy": "calibration_default",
+            "linear_gain_factor": 1.0,
+            "channel_ratio_spread": 0.0,
+            "warning": "",
+        }
+    roll_list = [round(float(x), 6) for x in roll_arr.tolist()]
+    ratios = roll_arr / np.maximum(calib_arr, 1e-6)
+    gain_k = float(np.exp(np.mean(np.log(ratios))))
+    spread = float(np.max(ratios) / np.min(ratios) - 1.0)
+    if spread <= float(ratio_spread_tol):
+        return {
+            "calibration_dmin": calib_list,
+            "current_roll_dmin": roll_list,
+            "effective_dmin": roll_list,
+            "dmin_policy": "linear_gain_normalized",
+            "linear_gain_factor": round(gain_k, 6),
+            "channel_ratio_spread": round(spread, 6),
+            "warning": "",
+        }
+    return {
+        "calibration_dmin": calib_list,
+        "current_roll_dmin": roll_list,
+        "effective_dmin": calib_list,
+        "dmin_policy": "calibration_dmin_preserved_mismatch_warning",
+        "linear_gain_factor": round(gain_k, 6),
+        "channel_ratio_spread": round(spread, 6),
+        "warning": (
+            f"本卷实测片基与标定片基的 RGB 通道比差异达 {spread * 100:.1f}%（超过 {ratio_spread_tol * 100:.0f}% 纯线性增益容差），"
+            "说明灯板光谱、胶卷批次或冲洗条件可能已偏移，无法仅靠替换片基消除；当前已保留原标定片基，请先用色卡验证或重新标定。"
+        ),
+    }
 
 
 def fit_calibration_profile(
@@ -263,6 +424,7 @@ def fit_calibration_profile(
     scan_backlight: str = "",
     notes: str = "",
     reference: dict[str, Any] | str | Path | None = None,
+    capture_conditions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fit a regularized density-to-linear-sRGB calibration profile from 24 ColorChecker patches."""
     if model not in ("matrix3x3", "poly2"):
@@ -280,6 +442,12 @@ def fit_calibration_profile(
     Y = np.log10(np.clip(ref_lin, 1e-4, 1.0))
     dens = _density_from_linear(obs, dmin)
     X = _design_matrix(dens, model)
+    min_rank = 4 if model == "matrix3x3" else 6
+    rank = int(np.linalg.matrix_rank(X))
+    if rank < min_rank:
+        raise ValueError(
+            f"色卡密度设计矩阵退化（有效秩 {rank} < {min_rank}），色块缺乏足够色彩与灰阶变化，无法拟合 {model} 模型。"
+        )
 
     if ridge is not None:
         best_ridge = float(ridge)
@@ -301,6 +469,21 @@ def fit_calibration_profile(
 
     W = _fit_ridge(X, Y, best_ridge)
     backlight = scan_backlight or light_source
+    ref_payload: dict[str, Any] = {
+        "reference_id": ref["reference_id"],
+        "reference_sha256": ref["reference_sha256"],
+        "illuminant": ref["illuminant"],
+        "adaptation_method": ref["adaptation_method"],
+        "gamut_linear_floor": float(ref.get("gamut_linear_floor", 0.002)),
+    }
+    if ref["reference_id"] not in _BUILTIN_REF_IDS:
+        ref_payload["source"] = str(ref.get("source") or "")
+        ref_payload["ref_lab_d65"] = [[round(float(v), 6) for v in row] for row in ref_lab.tolist()]
+        ref_payload["ref_linear"] = [[round(float(v), 6) for v in row] for row in ref_lin.tolist()]
+        if "ref_lab_input" in ref:
+            ref_payload["ref_lab_input"] = [
+                [round(float(v), 6) for v in row] for row in np.asarray(ref["ref_lab_input"]).tolist()
+            ]
     profile: dict[str, Any] = {
         "schema_version": CALIB_SCHEMA_VERSION,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -310,12 +493,7 @@ def fit_calibration_profile(
         "dmin": [round(float(x), 6) for x in dmin.tolist()],
         "weights": [[round(float(v), 8) for v in row] for row in W.tolist()],
         "train_patches_rgb": [[round(float(v), 6) for v in row] for row in obs.tolist()],
-        "reference": {
-            "reference_id": ref["reference_id"],
-            "reference_sha256": ref["reference_sha256"],
-            "illuminant": ref["illuminant"],
-            "adaptation_method": ref["adaptation_method"],
-        },
+        "reference": ref_payload,
         "metadata": {
             "film_stock": film_stock,
             "camera_model": camera_model,
@@ -324,6 +502,7 @@ def fit_calibration_profile(
             "light_source": backlight,
             "notes": notes,
         },
+        "capture_conditions": capture_conditions or {},
     }
     train_eval = evaluate_calibration_patches(obs, profile, reference=ref)
     profile["train_metrics"] = {
@@ -335,9 +514,11 @@ def fit_calibration_profile(
 def apply_calibration_profile(
     linear_strip: np.ndarray,
     profile: dict[str, Any],
+    *,
+    effective_dmin: list[float] | tuple[float, float, float] | np.ndarray | None = None,
 ) -> np.ndarray:
     """Apply a fitted calibration profile to a linear float32 negative RGB strip -> linear sRGB [0, 1]."""
-    dmin = np.asarray(profile["dmin"], dtype=np.float32)
+    dmin = np.asarray(effective_dmin if effective_dmin is not None else profile["dmin"], dtype=np.float32)
     weights = np.asarray(profile["weights"], dtype=np.float32)
     model = str(profile["model"])
     trans = np.clip(linear_strip.astype(np.float32, copy=False) / np.maximum(dmin[None, None, :], 1e-5), 1e-5, 2.0)
@@ -372,21 +553,24 @@ def evaluate_calibration_patches(
     exposure_ev_offset: float = 0.0,
     exposure_source: str = "recorded",
     reference: dict[str, Any] | str | Path | None = None,
+    current_roll_dmin: list[float] | tuple[float, float, float] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Evaluate a calibration profile on 24 measured ColorChecker patches using CIEDE2000.
 
+    When `reference` is omitted, restores the exact reference table stored in `profile["reference"]`.
     Reports both fixed-output raw metrics and pre-clip EV-normalized metrics (dividing unbounded
     predicted linear exposure by 2^exposure_ev_offset BEFORE [0, 1] display clipping) plus
-    out-of-gamut patch count.
+    out-of-gamut patch count and Dmin resolution provenance.
     """
     obs = np.asarray(patches_rgb, dtype=np.float64)
     if obs.shape != (24, 3):
         raise ValueError(f"需要 24×3 色块读数，实际为 {obs.shape}。")
-    dmin = np.asarray(profile["dmin"], dtype=np.float64)
+    dmin_res = resolve_calibration_dmin(profile, current_roll_dmin=current_roll_dmin)
+    dmin = np.asarray(dmin_res["effective_dmin"], dtype=np.float64)
     weights = np.asarray(profile["weights"], dtype=np.float64)
     model = str(profile["model"])
 
-    ref = _resolve_reference(reference)
+    ref = _resolve_reference(reference, profile=profile)
     ref_lab = ref["ref_lab_d65"]
 
     dens = _density_from_linear(obs, dmin)
@@ -422,6 +606,7 @@ def evaluate_calibration_patches(
         "ev_normalized": _summarize_de00(de00_norm),
         "reference_id": ref["reference_id"],
         "reference_sha256": ref["reference_sha256"],
+        "dmin_resolution": dmin_res,
         "per_patch": per_patch,
     }
 

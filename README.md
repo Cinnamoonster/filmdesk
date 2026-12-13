@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-2ea043.svg)](LICENSE)
 [![Platform: macOS](https://img.shields.io/badge/Platform-macOS%20(Tauri%202%20%2B%20Python%203.12)-1f6feb.svg)](#-环境准备与快速开始)
-[![Tests: 119 Passing](https://img.shields.io/badge/Tests-119%20Passed-2ea043.svg)](#架构与核心模块)
+[![Tests: 126 Passing](https://img.shields.io/badge/Tests-126%20Passed-2ea043.svg)](#架构与核心模块)
 [![HDR: 32-bit Float & XDR PQ](https://img.shields.io/badge/HDR-32--bit%20Float%20%26%20Rec.2020%20PQ-d29922.svg)](#核心能力)
 [![PRs Welcome](https://img.shields.io/badge/PRs-Welcome%20(Calibrations%20%26%20Cameras)-8957e5.svg)](CONTRIBUTING.md)
 
@@ -117,7 +117,7 @@ filmdesk/
 │   │   ├── color/                   # density_engine / colorimetry (CIEDE2000) / calibration / spectral_prior / xdr / darktable
 │   │   ├── runtime.py               # 单持有者状态机、roll_state.json 持久化与防漂移护栏
 │   │   └── server.py                # 本地回环 FastAPI + WebSocket 服务
-│   └── tests/                       # 119 项无硬件单元测试与端到端回归测试
+│   └── tests/                       # 126 项无硬件单元测试与端到端回归测试
 └── app/                             # Tauri 2 (Rust) + React 19 + TypeScript 桌面应用
     ├── src/                         # 三步定标面板、实时取景、4 角色卡标定向导与三模式后期灯箱
     └── src-tauri/                   # Rust Sidecar 进程守护、优雅释放 USB 与原生文件对话框
@@ -147,7 +147,7 @@ cd engine
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-# 运行 119 项无硬件自动化测试
+# 运行 126 项无硬件自动化测试
 PYTHONPATH=. .venv/bin/pytest -q
 ```
 

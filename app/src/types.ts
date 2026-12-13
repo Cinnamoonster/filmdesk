@@ -217,6 +217,7 @@ export interface EnginePacket {
   last_xdr_png?: string;
   last_xdr_avif?: string;
   last_preview?: string;
+  preview_stale?: boolean;
   last_graded?: string;
   last_dmin_rgb?: number[] | null;
   darktable_preset?: string;
@@ -230,6 +231,15 @@ export interface EnginePacket {
   auto_crop?: boolean;
   locked_dmin_rgb?: number[] | null;
   locked_dmin_source?: string;
+  locked_dmin_capture_meta?: {
+    shutter?: string;
+    iso?: string;
+    aperture?: string;
+    captured_at?: string;
+    flat_field_active?: boolean;
+    flat_field_sha256?: string;
+    master_path?: string;
+  } | null;
   roll_lock_mode?: "off" | "dmin" | "full";
   locked_roll_recipe?: Record<string, unknown> | null;
   roll_lock_exposure?: {
@@ -257,6 +267,8 @@ export interface EnginePacket {
     loocv_mean_de00?: number | null;
     metadata?: { film_stock?: string; camera_model?: string };
   } | null;
+  calibration_profile_warning?: string;
+  calibration_dmin_status?: CalibrationDminStatus | null;
   auto_grade_darktable?: boolean;
   auto_open_darktable?: boolean;
   defer_raw?: boolean;
@@ -366,8 +378,24 @@ export interface OpticalDiagnostics {
   backlight_id: string;
   backlight_label?: string;
   base_rgb_ratio?: number[];
+  blue_vs_red_ev?: number | null;
+  blue_vs_max_channel_ev?: number | null;
+  base_blue_transmission_loss_ev?: number | null;
   blue_loss_ev?: number | null;
   advice?: string;
+}
+
+export interface CalibrationDminStatus {
+  calibration_dmin: number[];
+  current_roll_dmin: number[] | null;
+  effective_dmin: number[];
+  dmin_policy:
+    | "calibration_default"
+    | "linear_gain_normalized"
+    | "calibration_dmin_preserved_mismatch_warning";
+  linear_gain_factor: number;
+  channel_ratio_spread: number;
+  warning: string;
 }
 
 export interface CameraSsfMeta {

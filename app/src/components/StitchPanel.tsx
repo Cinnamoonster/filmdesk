@@ -419,7 +419,7 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
               gap: 6,
             }}
           >
-            <div className="spread" style={{ gap: 6 }}>
+            <div className="spread" style={{ gap: 6, flexWrap: "wrap" }}>
               <span style={{ fontSize: 11.5 }}>
                 {lockedDmin ? (
                   <>
@@ -432,16 +432,30 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
                 )}
               </span>
               {lockedDmin ? (
-                <button
-                  type="button"
-                  className="ghost"
-                  disabled={lock}
-                  style={{ padding: "2px 7px", fontSize: 11 }}
-                  onClick={onClearRollDmin}
-                >
-                  <Unlock size={11} />
-                  解锁
-                </button>
+                <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+                  {packet.roll_lock_mode === "dmin" && (
+                    <button
+                      type="button"
+                      disabled={lock || !hasMosaic}
+                      style={{ padding: "2px 7px", fontSize: 11 }}
+                      onClick={() => onLockRollDmin("full")}
+                      title="保留当前实测片基 Dmin，用当前代表画格锁定黑位、斜率、白点与 XDR 锚点"
+                    >
+                      <Lock size={11} />
+                      保留实测片基，用当前画格锁全参数
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={lock}
+                    style={{ padding: "2px 7px", fontSize: 11 }}
+                    onClick={onClearRollDmin}
+                  >
+                    <Unlock size={11} />
+                    解锁
+                  </button>
+                </div>
               ) : (
                 <div className="row" style={{ gap: 4 }}>
                   <button
@@ -467,6 +481,17 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
                 </div>
               )}
             </div>
+            {lockedDmin && (packet.locked_dmin_source || packet.locked_roll_recipe) && (
+              <div className="muted mono" style={{ fontSize: 10.5 }}>
+                片基来源：{packet.locked_dmin_source || "未记录"}
+                {packet.roll_lock_mode === "full" &&
+                typeof packet.locked_roll_recipe?.tone_source === "string" &&
+                packet.locked_roll_recipe.tone_source
+                  ? ` · 阶调参考：${packet.locked_roll_recipe.tone_source}`
+                  : ""}
+                {packet.roll_lock_exposure?.shutter ? ` · 快门 ${packet.roll_lock_exposure.shutter}` : ""}
+              </div>
+            )}
             {packet.roll_lock_warning && (
               <div style={{ fontSize: 11, color: "#f59e0b" }}>
                 ⚠ {packet.roll_lock_warning}
@@ -613,6 +638,41 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
                   </button>
                 )}
               </div>
+              {packet.calibration_profile_path && packet.calibration_dmin_status && (
+                <div className="muted mono" style={{ fontSize: 10.5, lineHeight: 1.55 }}>
+                  <div>
+                    标定片基 B：{packet.calibration_dmin_status.calibration_dmin.map((v) => v.toFixed(3)).join(" / ")}
+                    {" · "}本卷片基 B：
+                    {packet.calibration_dmin_status.current_roll_dmin
+                      ? packet.calibration_dmin_status.current_roll_dmin.map((v) => v.toFixed(3)).join(" / ")
+                      : "未实测"}
+                  </div>
+                  <div>
+                    实际采用 B_eff：{packet.calibration_dmin_status.effective_dmin.map((v) => v.toFixed(3)).join(" / ")}（
+                    {packet.calibration_dmin_status.dmin_policy === "linear_gain_normalized"
+                      ? `线性通量归一 ×${packet.calibration_dmin_status.linear_gain_factor.toFixed(3)}`
+                      : packet.calibration_dmin_status.dmin_policy === "calibration_dmin_preserved_mismatch_warning"
+                      ? "通道比偏移，已保留标定片基"
+                      : "沿用标定默认片基"}
+                    ）
+                  </div>
+                  {packet.calibration_dmin_status.warning && (
+                    <div style={{ color: "#f59e0b", fontFamily: "inherit" }}>
+                      ⚠ {packet.calibration_dmin_status.warning}
+                    </div>
+                  )}
+                </div>
+              )}
+              {packet.calibration_profile_warning && (
+                <div style={{ fontSize: 11, color: "#f59e0b" }}>
+                  ⚠ {packet.calibration_profile_warning}
+                </div>
+              )}
+              {packet.preview_stale && (
+                <div style={{ fontSize: 11, color: "#f59e0b" }}>
+                  ⚠ 当前预览尚未按最新色彩模式更新，请点击重新预览或导出。
+                </div>
+              )}
             </div>
             <label className="row muted" style={{ cursor: "pointer", fontSize: 11.5 }}>
               <input

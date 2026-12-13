@@ -6,7 +6,7 @@ import math
 import os
 import shutil
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 import tifffile as tif
@@ -83,7 +83,11 @@ def process_hdr_stitch(
     auto_crop: bool = False,
     neutralize_highlights: bool = True,
     locked_recipe: dict | None = None,
-) -> dict[str, str]:
+    export_pq: bool = True,
+    spectral_prior_matrix: list[list[float]] | np.ndarray | None = None,
+    spectral_prior_meta: dict[str, Any] | None = None,
+    capture_binding: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Decode every bracket, fuse native float32 tiles, stitch, and render HDR PNG."""
     _validate_luminance(float(peak_nits))
     src = Path(folder).expanduser().resolve()
@@ -151,6 +155,15 @@ def process_hdr_stitch(
     mosaic = stitch_tiff_folder(out, notify=notify)
     hdr_mosaic = out / 'mosaic_hdr_linear.tif'
     mosaic.rename(hdr_mosaic)
+    if not export_pq:
+        notify('32-bit HDR 线性母版拼接完成（当前启用 SDR 实测标定，已跳过未标定的经验 PQ PNG 导出）')
+        return {
+            'hdr_mosaic': str(hdr_mosaic),
+            'xdr_png': '',
+            'xdr_avif': '',
+            'pq_skipped': True,
+            'pq_skipped_reason': 'calibrated_sdr_active',
+        }
     notify('32-bit HDR 拼接完成，正在输出 Rec.2020 PQ…')
     exported = export_xdr_pq_png(
         hdr_mosaic,
@@ -162,7 +175,16 @@ def process_hdr_stitch(
         exposure_ev=exposure_ev, warmth=warmth, tint=tint, auto_crop=auto_crop,
         neutralize_highlights=neutralize_highlights,
         locked_recipe=locked_recipe,
+        spectral_prior_matrix=spectral_prior_matrix,
+        spectral_prior_meta=spectral_prior_meta,
+        capture_binding=capture_binding,
     )
     if exported.get('avif_error'):
         notify(f"PNG 已完成；可选 AVIF 失败：{exported['avif_error']}")
-    return {'hdr_mosaic': str(hdr_mosaic), 'xdr_png': exported['xdr_png'], 'xdr_avif': exported['xdr_avif']}
+    return {
+        'hdr_mosaic': str(hdr_mosaic),
+        'xdr_png': exported['xdr_png'],
+        'xdr_avif': exported['xdr_avif'],
+        'xdr_recipe': exported.get('recipe_path', ''),
+        'pq_skipped': False,
+    }

@@ -118,11 +118,14 @@ def test_roll_state_persistence_and_anti_drift_capture_guard(tmp_path):
 
 
 def test_optical_diagnostics_spectral_prior_export_and_chart_wizard_http(tmp_path):
-    # Warm LED-B1 must show higher blue-channel loss than daylight LED-B5 on 5D2
+    # Warm LED-B1 must show higher red/blue and max-channel/blue disparity than daylight LED-B5 on 5D2,
+    # while LED-B5 orange-mask bare-backlight blue transmission loss is ~2.175 EV.
     d_warm = sp.compute_optical_diagnostics("Canon EOS 5D Mark II", "LED-B1")
     d_day = sp.compute_optical_diagnostics("Canon EOS 5D Mark II", "LED-B5")
     assert d_warm["matched_camera_id"] == "Canon_EOS_5D_Mark_II"
-    assert d_warm["blue_loss_ev"] > d_day["blue_loss_ev"] + 0.5
+    assert d_warm["blue_vs_red_ev"] > d_day["blue_vs_red_ev"] + 0.5
+    assert d_warm["blue_vs_max_channel_ev"] > d_day["blue_vs_max_channel_ev"] + 0.5
+    assert abs(d_day["base_blue_transmission_loss_ev"] - 2.175) < 0.02
 
     eng = FilmDeskEngine(workspace=tmp_path, initial_mode="idle")
     eng.meta = {"model": "Canon EOS 5D Mark II", "fields": {"shutterspeed": {"value": "1/30"}, "iso": {"value": "100"}, "aperture": {"value": "8"}}}

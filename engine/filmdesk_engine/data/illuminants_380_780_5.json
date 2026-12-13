@@ -603,7 +603,7 @@
       ]
     },
     "LED-B5": {
-      "label": "CIE LED-B5 (Daylight High-CRI Phosphor LED ~6598K)",
+      "label": "CIE LED-B5 (Daylight Phosphor LED ~6598K, Ra ≈ 80.3)",
       "spd": [
         0.0,
         0.000309,
@@ -689,7 +689,7 @@
       ]
     },
     "LED-RGB1": {
-      "label": "CIE LED-RGB1 (Narrowband RGB Tri-Band LED)",
+      "label": "CIE LED-RGB1 (Simultaneous Tri-Band RGB LED ~2840K, Ra ≈ 57.4)",
       "spd": [
         0.0,
         0.0,

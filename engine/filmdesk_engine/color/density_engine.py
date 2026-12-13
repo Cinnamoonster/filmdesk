@@ -196,8 +196,16 @@ def estimate_dmin_from_linear_array(sub: np.ndarray) -> list[float]:
     return [round(v, 5) for v in dmin]
 
 
-def estimate_dmin_from_file(path: str | Path) -> list[float]:
-    """Estimate linear film-base Dmin from either a linear mosaic TIFF or a camera RAW file (.CR2/.DNG)."""
+def estimate_dmin_from_file(
+    path: str | Path,
+    *,
+    flat_field_path: str | Path | None = None,
+) -> list[float]:
+    """Estimate linear film-base Dmin from either a linear mosaic TIFF or a camera RAW file (.CR2/.DNG).
+
+    When reading a RAW file directly and `flat_field_path` is provided, applies the same float32
+    flat-field gain map used during stitching so center/edge channel ratios remain consistent.
+    """
     src = Path(path).expanduser().resolve()
     if not src.is_file():
         raise FileNotFoundError(f"找不到可用于采样片基的文件：{src}")
@@ -207,11 +215,16 @@ def estimate_dmin_from_file(path: str | Path) -> list[float]:
 
         sub, _, _ = _read_linear_subsample(src, max_width=1400)
         return estimate_dmin_from_linear_array(sub)
-    from ..stitch.linear import decode_linear_frame
+    from ..stitch.linear import apply_flat_field_float, decode_linear_frame, load_flat_field
 
     raw_u16 = decode_linear_frame(src)
-    step = max(1, raw_u16.shape[1] // 1400)
-    sub = raw_u16[::step, ::step].astype(np.float32) / 65535.0
+    lin = raw_u16.astype(np.float32) / 65535.0
+    if flat_field_path:
+        flat = load_flat_field(flat_field_path)
+        if flat is not None:
+            lin = apply_flat_field_float(lin, flat)
+    step = max(1, lin.shape[1] // 1400)
+    sub = lin[::step, ::step]
     return estimate_dmin_from_linear_array(sub)
 
 
@@ -708,16 +721,18 @@ def render_fast_adjusted_preview(
     spectral_prior_matrix: list[list[float]] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Render a live positive JPEG without touching full-resolution deliverables."""
-    from .calibration import load_calibration_profile
+    from .calibration import load_calibration_profile, resolve_calibration_dmin
 
     src = Path(mosaic_tif).expanduser().resolve()
     controls = clamp_adjustments(exposure_ev, warmth, tint)
     calib_key = None
+    dmin_resolution = None
     if calibration_profile is not None:
         cdata = load_calibration_profile(calibration_profile)
+        dmin_resolution = resolve_calibration_dmin(cdata, current_roll_dmin=locked_dmin)
         calib_key = (
             str(cdata["model"]),
-            tuple(float(x) for x in cdata["dmin"]),
+            tuple(float(x) for x in dmin_resolution["effective_dmin"]),
             tuple(tuple(float(v) for v in row) for row in cdata["weights"]),
         )
     prior_key = (
@@ -754,6 +769,7 @@ def render_fast_adjusted_preview(
         "engine": "calibrated" if calib_key is not None else "density",
         "preview_path": str(dst),
         "dmin_rgb": dmin,
+        "dmin_resolution": dmin_resolution,
         "auto_crop": auto_crop,
         **controls,
     }
@@ -777,9 +793,10 @@ def grade_with_density_engine(
     calibration_profile: str | Path | dict[str, Any] | None = None,
     spectral_prior_matrix: list[list[float]] | np.ndarray | None = None,
     spectral_prior_meta: dict[str, Any] | None = None,
+    capture_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Strip-streamed 16-bit TIFF or 95% JPEG export using our density-domain engine or measured calibration profile."""
-    from .calibration import apply_calibration_profile, load_calibration_profile
+    from .calibration import apply_calibration_profile, load_calibration_profile, resolve_calibration_dmin
     from .darktable import FILM_STOCK_PRESETS, _read_linear_subsample, _write_preview_from_graded_tiff
 
     if preset_id not in FILM_STOCK_PRESETS:
@@ -796,10 +813,14 @@ def grade_with_density_engine(
 
     calib_data: dict[str, Any] | None = None
     calib_source = ""
+    dmin_resolution: dict[str, Any] | None = None
+    effective_calib_dmin: list[float] | None = None
     if calibration_profile is not None:
         calib_data = load_calibration_profile(calibration_profile)
         if isinstance(calibration_profile, (str, Path)):
             calib_source = str(Path(calibration_profile).expanduser().resolve())
+        dmin_resolution = resolve_calibration_dmin(calib_data, current_roll_dmin=locked_dmin)
+        effective_calib_dmin = dmin_resolution["effective_dmin"]
 
     preset = FILM_STOCK_PRESETS[preset_id]
     sub, _, _ = _read_linear_subsample(src, max_width=1600)
@@ -807,7 +828,7 @@ def grade_with_density_engine(
         sub,
         scanner_profile=scanner_profile,
         preset_cfg=preset,
-        locked_dmin=calib_data["dmin"] if calib_data is not None else locked_dmin,
+        locked_dmin=effective_calib_dmin if calib_data is not None else locked_dmin,
         exposure_ev=exposure_ev,
         warmth=warmth,
         tint=tint,
@@ -841,7 +862,7 @@ def grade_with_density_engine(
         y_end = min(y + 256, bottom)
         linear = np.maximum(img[y:y_end, left:right, :3].astype(np.float32) / divisor, 0.0)
         if calib_data is not None:
-            pos_lin = apply_calibration_profile(linear, calib_data)
+            pos_lin = apply_calibration_profile(linear, calib_data, effective_dmin=effective_calib_dmin)
             if any(controls.values()):
                 pos_lin = np.clip(_adjust_positive(pos_lin, **controls), 0.0, 1.0)
         else:
@@ -910,6 +931,8 @@ def grade_with_density_engine(
         "warmth": float(params["warmth"]),
         "tint": float(params["tint"]),
         "dmin": [round(float(x), 6) for x in params["dmin"].tolist()],
+        "dmin_resolution": dmin_resolution,
+        "capture_binding": capture_binding,
         "d_floor": [round(float(x), 6) for x in params["d_floor"].tolist()],
         "slope": [round(float(x), 6) for x in params["slope"].tolist()],
         "d_white": round(float(params["d_white"]), 6),
@@ -929,12 +952,15 @@ def grade_with_density_engine(
                 "model": calib_data["model"],
                 "ridge": calib_data.get("ridge"),
                 "dmin": calib_data["dmin"],
+                "effective_dmin": effective_calib_dmin,
+                "dmin_policy": dmin_resolution["dmin_policy"] if dmin_resolution else "calibration_default",
                 "weights": calib_data["weights"],
                 "loocv_mean_de00": calib_data.get("loocv_mean_de00"),
                 "reference": calib_data.get("reference"),
                 "train_metrics": calib_data.get("train_metrics"),
                 "validation_metrics": calib_data.get("validation_metrics"),
                 "metadata": calib_data.get("metadata"),
+                "capture_conditions": calib_data.get("capture_conditions"),
             }
             if calib_data is not None
             else None
@@ -964,18 +990,21 @@ def grade_with_density_engine(
         "recipe_path": str(recipe_path),
         "xmp_path": "",
         "dmin_rgb": [round(float(x), 4) for x in params["dmin"].tolist()],
+        "dmin_resolution": dmin_resolution,
         "dmin_locked": bool(params["dmin_locked"]),
         "roll_lock_mode": "calibrated" if calib_data is not None else params["roll_lock_mode"],
         "neutralize_highlights": bool(neutralize_highlights),
         "flip_horizontal": bool(flip_horizontal),
         "d_max": round(float(params["d_white"]), 4),
         "calibration_sha256": calib_digest,
+        "calibration_dmin_warning": dmin_resolution["warning"] if dmin_resolution else "",
         "calibration_profile": (
             {
                 "source": calib_source,
                 "profile_sha256": calib_digest,
                 "model": calib_data["model"],
                 "metadata": calib_data.get("metadata"),
+                "dmin_resolution": dmin_resolution,
             }
             if calib_data is not None
             else None

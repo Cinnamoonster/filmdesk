@@ -38,5 +38,5 @@ Keywords: film-scanning, camera-scanning, analog-photography, c41-negative-inver
 3. All RAW, roll-state, and deliverable writes are atomic (`.part` + `fsync` + `os.replace`).
 
 ## Verification Commands
-- Backend tests (hardware-free): `cd engine && PYTHONPATH=. .venv/bin/pytest -q` (119 tests)
+- Backend tests (hardware-free): `cd engine && PYTHONPATH=. .venv/bin/pytest -q` (126 tests)
 - Frontend production build: `cd app && npm run build`

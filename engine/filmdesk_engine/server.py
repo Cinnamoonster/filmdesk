@@ -161,6 +161,9 @@ class SpectralPriorPayload(BaseModel):
 class ChartPreviewPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     chart_path: str
+    slot: str = "train"
+    flip_horizontal: bool = False
+    rotation_deg: int = 0
 
 
 class ChartFitPayload(BaseModel):
@@ -177,6 +180,8 @@ class ChartFitPayload(BaseModel):
     camera_model: str = ""
     scene_illuminant: str = ""
     scan_backlight: str = ""
+    flip_horizontal: bool = False
+    rotation_deg: int = 0
     output_path: str | None = None
     activate: bool = True
 
@@ -405,7 +410,13 @@ def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
     ) -> dict[str, Any]:
         require_token(x_desk)
         try:
-            return await asyncio.to_thread(engine.render_chart_preview, payload.chart_path)
+            return await asyncio.to_thread(
+                engine.render_chart_preview,
+                payload.chart_path,
+                slot=payload.slot,
+                flip_horizontal=payload.flip_horizontal,
+                rotation_deg=payload.rotation_deg,
+            )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -430,6 +441,8 @@ def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
                 camera_model=payload.camera_model,
                 scene_illuminant=payload.scene_illuminant,
                 scan_backlight=payload.scan_backlight,
+                flip_horizontal=payload.flip_horizontal,
+                rotation_deg=payload.rotation_deg,
                 output_path=payload.output_path,
                 activate=payload.activate,
             )
@@ -541,7 +554,7 @@ def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
         x_desk: str | None = Header(default=None),
     ) -> dict[str, Any]:
         require_token(x_desk)
-        target = payload.mosaic_path or engine.last_hdr_mosaic or engine.last_mosaic_path
+        target = payload.mosaic_path or engine._resolve_active_mosaic()
         if not target:
             raise HTTPException(status_code=400, detail="当前没有已生成的线性拼接 TIFF。")
         try:
@@ -558,7 +571,7 @@ def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
         x_desk: str | None = Header(default=None),
     ) -> dict[str, Any]:
         require_token(x_desk)
-        target = payload.mosaic_path or engine.last_hdr_mosaic or engine.last_mosaic_path
+        target = payload.mosaic_path or engine._resolve_active_mosaic()
         if not target:
             raise HTTPException(status_code=400, detail="当前没有已生成的线性拼接 TIFF，请先完成拼接。")
         try:
@@ -590,7 +603,7 @@ def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
         x_desk: str | None = Header(default=None),
     ) -> dict[str, Any]:
         require_token(x_desk)
-        target = payload.mosaic_path or engine.last_hdr_mosaic or engine.last_mosaic_path
+        target = payload.mosaic_path or engine._resolve_active_mosaic()
         if not target:
             raise HTTPException(status_code=400, detail="当前没有已生成的 mosaic.tif。")
         if not payload.style_xmp:

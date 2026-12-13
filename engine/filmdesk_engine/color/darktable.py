@@ -767,6 +767,7 @@ def grade_with_darktable_preset(
     calibration_profile: str | Path | dict[str, Any] | None = None,
     spectral_prior_matrix: list[list[float]] | Any = None,
     spectral_prior_meta: dict[str, Any] | None = None,
+    capture_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Zero-touch automated film inversion & export using built-in film stock presets.
 
@@ -792,6 +793,7 @@ def grade_with_darktable_preset(
             calibration_profile=calibration_profile,
             spectral_prior_matrix=spectral_prior_matrix,
             spectral_prior_meta=spectral_prior_meta,
+            capture_binding=capture_binding,
         )
 
     info = detect_darktable()
@@ -878,17 +880,27 @@ def generate_quick_negative_preview(
     mosaic_tif: str | Path,
     out_jpg: str | Path | None = None,
     max_width: int = 2000,
+    *,
+    flip_horizontal: bool = False,
+    rotation_deg: int = 0,
 ) -> dict[str, Any]:
     """Generate a quick orange-mask-removed positive preview JPG from a linear 16/32-bit mosaic.tif.
 
     Uses density inversion (D = -log10(I / Dmin)) with per-channel percentile estimation so the user
     can immediately inspect seams, framing, and colors before or alongside Darktable negadoctor.
     """
+    from .calibration import apply_chart_orientation
+
     src = Path(mosaic_tif).expanduser().resolve()
     if not src.is_file():
         raise FileNotFoundError(f"找不到拼接结果：{src}")
 
     sub, w, h = _read_linear_subsample(src, max_width=max_width)
+    rot = int(rotation_deg) % 360
+    if rot in (90, 270):
+        w, h = h, w
+    if rot != 0 or flip_horizontal:
+        sub = apply_chart_orientation(sub, flip_horizontal=flip_horizontal, rotation_deg=rot)
 
     # Mask out pure black unmapped border AND clipped bare backlight pixels
     lum = sub.mean(axis=2)

@@ -181,8 +181,79 @@ def colorchecker_reference_lab() -> np.ndarray:
     return srgb_linear_to_lab(colorchecker_reference_linear())
 
 
+GAMUT_LINEAR_FLOOR = 0.002
+
+_CC24_GRID_INDEX: dict[str, int] = {
+    f"{row}{col}": r * 6 + (col - 1)
+    for r, row in enumerate(("A", "B", "C", "D"))
+    for col in range(1, 7)
+}
+_CC24_NAME_INDEX: dict[str, int] = {
+    name.lower().strip(): idx for idx, name in enumerate(COLORCHECKER_PATCH_NAMES)
+}
+# Also allow short names for neutral patches (e.g. "White", "Neutral 8", "Black")
+_CC24_NAME_INDEX.update({
+    "white": 18,
+    "white 9.5": 18,
+    "neutral 8": 19,
+    "neutral 6.5": 20,
+    "neutral 5": 21,
+    "neutral 3.5": 22,
+    "black": 23,
+    "black 2": 23,
+})
+
+
+def _parse_float_locale(token: str) -> float:
+    """Parse float accepting both '.' and European/BabelColor ',' decimal separators."""
+    s = token.strip().strip('"').strip("'")
+    if "," in s and "." not in s:
+        s = s.replace(",", ".")
+    return float(s)
+
+
+def _map_cgats_sample_index(sample_id: str | None, sample_name: str | None) -> int | None:
+    """Map ColorChecker CGATS SAMPLE_ID / SAMPLE_NAME (A1..D6, 1..24, or patch name) to canonical 0..23 index."""
+    for raw in (sample_id, sample_name):
+        if not raw:
+            continue
+        tok = raw.strip().strip('"').strip("'")
+        if not tok:
+            continue
+        up = tok.upper()
+        if up in _CC24_GRID_INDEX:
+            return _CC24_GRID_INDEX[up]
+        low = tok.lower()
+        if low in _CC24_NAME_INDEX:
+            return _CC24_NAME_INDEX[low]
+    if sample_id:
+        tok = sample_id.strip().strip('"').strip("'")
+        if tok.isdigit():
+            n = int(tok)
+            if 1 <= n <= 24:
+                return n - 1
+    return None
+
+
+def _split_cgats_row(line: str) -> list[str]:
+    """Split a CGATS data line respecting tab-separated or quoted tokens."""
+    if "\t" in line:
+        return [tok.strip().strip('"').strip("'") for tok in line.split("\t") if tok.strip() != ""]
+    import shlex
+
+    try:
+        return shlex.split(line)
+    except ValueError:
+        return line.split()
+
+
 def _parse_cgats_lab(text: str) -> tuple[np.ndarray, str]:
-    """Parse 24 LAB_L / LAB_A / LAB_B rows from a CGATS / BabelColor measurement file."""
+    """Parse 24 LAB_L / LAB_A / LAB_B rows from a CGATS / BabelColor measurement file.
+
+    Handles European comma decimals (e.g. '37,54'), column-major BabelColor/X-Rite ordering
+    via SAMPLE_ID / SAMPLE_NAME ('A1..D6', '1..24', or patch names), and validates that all
+    24 unique ColorChecker patches are present with no duplicates or missing entries.
+    """
     lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     fmt_cols: list[str] = []
     in_fmt = False
@@ -210,7 +281,7 @@ def _parse_cgats_lab(text: str) -> tuple[np.ndarray, str]:
         if in_fmt:
             fmt_cols.extend(ln.split())
         elif in_data:
-            rows.append(ln.split())
+            rows.append(_split_cgats_row(ln))
     if not fmt_cols or len(rows) < 24:
         raise ValueError("CGATS 文件缺少有效的 BEGIN_DATA_FORMAT 或 24 行数据。")
     col_map = {name.upper(): idx for idx, name in enumerate(fmt_cols)}
@@ -218,11 +289,110 @@ def _parse_cgats_lab(text: str) -> tuple[np.ndarray, str]:
         if req not in col_map:
             raise ValueError(f"CGATS 文件缺少必需列：{req}")
     il, ia, ib = col_map["LAB_L"], col_map["LAB_A"], col_map["LAB_B"]
+    id_col = col_map.get("SAMPLE_ID")
+    name_col = col_map.get("SAMPLE_NAME") or col_map.get("SAMPLE_LOC")
+
+    if len(rows) != 24:
+        raise ValueError(f"ColorChecker 24 CGATS 必须正好包含 24 行色块数据，实际解析到 {len(rows)} 行。")
+
+    if id_col is not None or name_col is not None:
+        ordered = np.empty((24, 3), dtype=np.float64)
+        seen: set[int] = set()
+        mapped_any = False
+        unmapped = False
+        for row in rows:
+            sid = row[id_col] if (id_col is not None and id_col < len(row)) else None
+            sname = row[name_col] if (name_col is not None and name_col < len(row)) else None
+            idx = _map_cgats_sample_index(sid, sname)
+            if idx is None:
+                unmapped = True
+                break
+            mapped_any = True
+            if idx in seen:
+                raise ValueError(f"CGATS 文件存在重复色块标识（SAMPLE_ID={sid!r}, SAMPLE_NAME={sname!r}）。")
+            seen.add(idx)
+            ordered[idx] = [_parse_float_locale(row[il]), _parse_float_locale(row[ia]), _parse_float_locale(row[ib])]
+        if mapped_any and not unmapped:
+            if len(seen) != 24:
+                missing = sorted(set(range(24)) - seen)
+                raise ValueError(f"CGATS 文件缺少色块索引：{missing}")
+            return ordered, whitepoint
+        if mapped_any and unmapped:
+            raise ValueError("CGATS 文件部分色块 SAMPLE_ID/SAMPLE_NAME 无法映射到 ColorChecker 24，请核对样本名称。")
+
     lab = np.array(
-        [[float(r[il]), float(r[ia]), float(r[ib])] for r in rows[:24]],
+        [[_parse_float_locale(r[il]), _parse_float_locale(r[ia]), _parse_float_locale(r[ib])] for r in rows],
         dtype=np.float64,
     )
     return lab, whitepoint
+
+
+def _finalize_lab_reference(
+    lab_in: np.ndarray,
+    illuminant: str,
+    *,
+    reference_id: str,
+    source: str,
+    reference_sha256: str,
+) -> dict[str, Any]:
+    """Canonicalize any 24x3 CIELAB reference through identical Bradford adaptation and gamut flooring."""
+    lab_arr = np.asarray(lab_in, dtype=np.float64)
+    if lab_arr.shape != (24, 3) or not np.isfinite(lab_arr).all():
+        raise ValueError("色卡参考 Lab 数据必须为 24×3 有限数值。")
+    illum = str(illuminant or "D50").upper().strip()
+    if illum == "D50":
+        xyz_d50 = lab_to_xyz(lab_arr, D50_WHITE_XYZ)
+        xyz_d65 = bradford_adapt_xyz(xyz_d50, D50_WHITE_XYZ, D65_WHITE_XYZ)
+        adapt_method = "Bradford_D50_to_D65"
+    elif illum == "D65":
+        xyz_d65 = lab_to_xyz(lab_arr, D65_WHITE_XYZ)
+        adapt_method = "none"
+    else:
+        raise ValueError(f"暂不支持的参考白点：{illum}（仅支持 D50 / D65）")
+    # Uniform out-of-sRGB-gamut floor across builtin, JSON, and CGATS so identical Lab data
+    # produces bit-identical regression targets and CIEDE2000 metrics regardless of file format.
+    ref_lin = np.clip(xyz_to_srgb_linear(xyz_d65), GAMUT_LINEAR_FLOOR, 1.0)
+    ref_lab_d65 = xyz_to_lab(xyz_d65, D65_WHITE_XYZ)
+    return {
+        "reference_id": reference_id,
+        "source": source,
+        "reference_sha256": reference_sha256,
+        "illuminant": illum,
+        "adaptation_method": adapt_method,
+        "gamut_linear_floor": GAMUT_LINEAR_FLOOR,
+        "ref_lab_input": lab_arr,
+        "ref_linear": ref_lin,
+        "ref_lab_d65": ref_lab_d65,
+    }
+
+
+def reference_from_profile_dict(ref_meta: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Restore the exact ColorChecker reference dataset stored in a calibration profile."""
+    if not isinstance(ref_meta, dict):
+        return None
+    ref_id = str(ref_meta.get("reference_id") or "").strip()
+    if ref_id in ("cc24_after2014", "cc24_before2014", "builtin_srgb_nominal_d65"):
+        return load_colorchecker_reference(ref_id)
+    if "ref_lab_d65" in ref_meta and "ref_linear" in ref_meta:
+        ref_lab_d65 = np.asarray(ref_meta["ref_lab_d65"], dtype=np.float64)
+        ref_lin = np.clip(np.asarray(ref_meta["ref_linear"], dtype=np.float64), GAMUT_LINEAR_FLOOR, 1.0)
+        if ref_lab_d65.shape == (24, 3) and ref_lin.shape == (24, 3):
+            return {
+                "reference_id": ref_id or "embedded_custom_reference",
+                "source": str(ref_meta.get("source") or "embedded_in_profile"),
+                "reference_sha256": str(ref_meta.get("reference_sha256") or ""),
+                "illuminant": str(ref_meta.get("illuminant") or "D50"),
+                "adaptation_method": str(ref_meta.get("adaptation_method") or "none"),
+                "gamut_linear_floor": float(ref_meta.get("gamut_linear_floor", GAMUT_LINEAR_FLOOR)),
+                "ref_lab_input": (
+                    np.asarray(ref_meta["ref_lab_input"], dtype=np.float64)
+                    if "ref_lab_input" in ref_meta
+                    else ref_lab_d65
+                ),
+                "ref_linear": ref_lin,
+                "ref_lab_d65": ref_lab_d65,
+            }
+    return None
 
 
 _DATA_DIR = Path(__file__).resolve().parents[1] / "data"
@@ -288,22 +458,14 @@ def load_colorchecker_reference(path: str | Path | None = None) -> dict[str, Any
         payload = json.loads(cc_file.read_text(encoding="utf-8"))
         chart = payload["charts"][ref_key]
         lab_d50 = np.asarray(chart["lab"], dtype=np.float64)
-        xyz_d50 = lab_to_xyz(lab_d50, D50_WHITE_XYZ)
-        xyz_d65 = bradford_adapt_xyz(xyz_d50, D50_WHITE_XYZ, D65_WHITE_XYZ)
-        # Floor negative out-of-sRGB-gamut channels (e.g. post-2014 Cyan R<0) at 0.002 so
-        # log10 regression is not pulled by extreme -4.0 outliers.
-        ref_lin = np.clip(xyz_to_srgb_linear(xyz_d65), 0.002, 1.0)
-        ref_lab_d65 = xyz_to_lab(xyz_d65, D65_WHITE_XYZ)
         digest = hashlib.sha256(json.dumps(chart["lab"], separators=(",", ":")).encode("utf-8")).hexdigest()
-        return {
-            "reference_id": ref_key,
-            "source": f"{payload.get('source', 'colour-science/colour')} ({payload.get('license', 'BSD-3-Clause')})",
-            "reference_sha256": digest,
-            "illuminant": "D50",
-            "adaptation_method": "Bradford_D50_to_D65",
-            "ref_linear": ref_lin,
-            "ref_lab_d65": ref_lab_d65,
-        }
+        return _finalize_lab_reference(
+            lab_d50,
+            "D50",
+            reference_id=ref_key,
+            source=f"{payload.get('source', 'colour-science/colour')} ({payload.get('license', 'BSD-3-Clause')})",
+            reference_sha256=digest,
+        )
 
     src = Path(path).expanduser().resolve()
     if not src.is_file():
@@ -317,59 +479,40 @@ def load_colorchecker_reference(path: str | Path | None = None) -> dict[str, Any
         ref_id = str(data.get("reference_id") or src.stem)
         illum = str(data.get("illuminant") or data.get("whitepoint") or "D50").upper()
         if "lab" in data:
-            lab_in = np.asarray(data["lab"], dtype=np.float64)
-            if lab_in.shape != (24, 3):
-                raise ValueError("参考 JSON 的 lab 必须为 24×3。")
-            if illum == "D50":
-                xyz_d50 = lab_to_xyz(lab_in, D50_WHITE_XYZ)
-                xyz_d65 = bradford_adapt_xyz(xyz_d50, D50_WHITE_XYZ, D65_WHITE_XYZ)
-                adapt_method = "Bradford_D50_to_D65"
-            elif illum == "D65":
-                xyz_d65 = lab_to_xyz(lab_in, D65_WHITE_XYZ)
-                adapt_method = "none"
-            else:
-                raise ValueError(f"暂不支持的参考白点：{illum}（仅支持 D50 / D65）")
-            ref_lin = np.clip(xyz_to_srgb_linear(xyz_d65), 1e-4, 1.0)
-            ref_lab = xyz_to_lab(xyz_d65, D65_WHITE_XYZ)
-        elif "srgb_linear" in data:
-            ref_lin = np.clip(np.asarray(data["srgb_linear"], dtype=np.float64), 1e-4, 1.0)
+            return _finalize_lab_reference(
+                np.asarray(data["lab"], dtype=np.float64),
+                illum,
+                reference_id=ref_id,
+                source=str(src),
+                reference_sha256=digest,
+            )
+        if "srgb_linear" in data:
+            ref_lin = np.clip(np.asarray(data["srgb_linear"], dtype=np.float64), GAMUT_LINEAR_FLOOR, 1.0)
             if ref_lin.shape != (24, 3):
                 raise ValueError("参考 JSON 的 srgb_linear 必须为 24×3。")
             ref_lab = srgb_linear_to_lab(ref_lin)
-            illum = "D65"
-            adapt_method = "none"
-        else:
-            raise ValueError("参考 JSON 必须包含 'lab' 或 'srgb_linear' 字段。")
-        return {
-            "reference_id": ref_id,
-            "source": str(src),
-            "reference_sha256": digest,
-            "illuminant": illum,
-            "adaptation_method": adapt_method,
-            "ref_linear": ref_lin,
-            "ref_lab_d65": ref_lab,
-        }
+            return {
+                "reference_id": ref_id,
+                "source": str(src),
+                "reference_sha256": digest,
+                "illuminant": "D65",
+                "adaptation_method": "none",
+                "gamut_linear_floor": GAMUT_LINEAR_FLOOR,
+                "ref_lab_input": ref_lab,
+                "ref_linear": ref_lin,
+                "ref_lab_d65": ref_lab,
+            }
+        raise ValueError("参考 JSON 必须包含 'lab' 或 'srgb_linear' 字段。")
 
     # CGATS / plain text Lab table
     lab_in, illum = _parse_cgats_lab(text)
-    if illum == "D50":
-        xyz_d50 = lab_to_xyz(lab_in, D50_WHITE_XYZ)
-        xyz_d65 = bradford_adapt_xyz(xyz_d50, D50_WHITE_XYZ, D65_WHITE_XYZ)
-        adapt_method = "Bradford_D50_to_D65"
-    else:
-        xyz_d65 = lab_to_xyz(lab_in, D65_WHITE_XYZ)
-        adapt_method = "none"
-    ref_lin = np.clip(xyz_to_srgb_linear(xyz_d65), 1e-4, 1.0)
-    ref_lab = xyz_to_lab(xyz_d65, D65_WHITE_XYZ)
-    return {
-        "reference_id": src.stem,
-        "source": str(src),
-        "reference_sha256": digest,
-        "illuminant": illum,
-        "adaptation_method": adapt_method,
-        "ref_linear": ref_lin,
-        "ref_lab_d65": ref_lab,
-    }
+    return _finalize_lab_reference(
+        lab_in,
+        illum,
+        reference_id=src.stem,
+        source=str(src),
+        reference_sha256=digest,
+    )
 
 
 def ciede2000(

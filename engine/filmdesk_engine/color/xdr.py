@@ -6,6 +6,7 @@ PNG metadata cannot itself guarantee HDR presentation in a particular viewer.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import struct
@@ -13,6 +14,7 @@ import subprocess
 import tempfile
 import zlib
 from pathlib import Path
+from typing import Any
 
 import cv2 as cv
 import numpy as np
@@ -223,6 +225,9 @@ def export_xdr_pq_png(
     auto_crop: bool = False,
     neutralize_highlights: bool = True,
     locked_recipe: dict | None = None,
+    spectral_prior_matrix: list[list[float]] | np.ndarray | None = None,
+    spectral_prior_meta: dict[str, Any] | None = None,
+    capture_binding: dict[str, Any] | None = None,
 ) -> dict:
     """Render HDR using shared Beer-Lambert density-domain unmixing, core paper-white anchor, and smooth highlight shoulder.
 
@@ -282,6 +287,7 @@ def export_xdr_pq_png(
             locked_dmin=locked_dmin,
             neutralize_highlights=neutralize_highlights,
             locked_recipe=locked_recipe,
+            spectral_prior_matrix=spectral_prior_matrix,
         )
         dmin_tiff = dens_params["dmin"]
         mask_sub = dens_params["mask_sub"]
@@ -364,8 +370,66 @@ def export_xdr_pq_png(
             dst.write(_hdr_chunks(peak_nits, paper_white_nits))
             shutil.copyfileobj(src, dst)
         os.replace(tagged, target)
-    result = {'xdr_png': str(target), 'xdr_avif': '', 'peak_nits': peak_nits,
-              'paper_white_nits': paper_white_nits, 'max_content_nits': max_nits,
+
+    from .. import __version__
+    from .calibration import file_sha256
+
+    matrix_source = (
+        dens_params.get("matrix_source", "empirical_scanner")
+        if dens_params is not None
+        else "positive_passthrough"
+    )
+    recipe_path = target.with_name(f"{target.name}.recipe.json")
+    recipe_payload = {
+        "schema_version": 2,
+        "engine_version": __version__,
+        "engine": "xdr_pq",
+        "supported_modes": ["density", "theoretical_prior"],
+        "calibrated_profile_supported": False,
+        "negative": bool(negative),
+        "matrix_source": matrix_source,
+        "spectral_prior": spectral_prior_meta if (negative and spectral_prior_matrix is not None) else None,
+        "source": str(source),
+        "input_sha256": file_sha256(source),
+        "output": str(target),
+        "scanner_profile": scanner_profile,
+        "preset_id": preset_id,
+        "roll_lock_mode": dens_params["roll_lock_mode"] if dens_params is not None else "off",
+        "neutralize_highlights": bool(neutralize_highlights),
+        "flip_horizontal": bool(flip_horizontal),
+        "auto_crop": bool(auto_crop),
+        "crop_box": list(box) if box is not None else None,
+        "exposure_ev": float(controls["exposure_ev"]),
+        "warmth": float(controls["warmth"]),
+        "tint": float(controls["tint"]),
+        "peak_nits": peak_nits,
+        "paper_white_nits": paper_white_nits,
+        "max_content_nits": round(float(max_nits), 4),
+        "xdr_anchor": round(float(anchor), 8),
+        "dmin": [round(float(x), 6) for x in dmin_tiff.tolist()] if negative else None,
+        "density_matrix": (
+            [[round(float(v), 6) for v in row] for row in dens_params["density_matrix"].tolist()]
+            if dens_params is not None
+            else None
+        ),
+        "capture_binding": capture_binding,
+        "color_assumption": "unprofiled linear sRGB working render -> Rec.2020",
+    }
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", prefix=".xdr-recipe-", suffix=".json", dir=target.parent, delete=False,
+    ) as rf:
+        tmp_recipe = Path(rf.name)
+        json.dump(recipe_payload, rf, ensure_ascii=False, indent=2)
+    try:
+        os.replace(tmp_recipe, recipe_path)
+    finally:
+        if tmp_recipe.exists():
+            tmp_recipe.unlink(missing_ok=True)
+
+    result = {'xdr_png': str(target), 'xdr_avif': '', 'recipe_path': str(recipe_path),
+              'peak_nits': peak_nits, 'paper_white_nits': paper_white_nits,
+              'max_content_nits': max_nits, 'xdr_anchor': round(float(anchor), 8),
+              'matrix_source': matrix_source,
               'dmin_rgb': dmin_tiff.tolist() if negative else None,
               'color_assumption': 'unprofiled linear sRGB working render -> Rec.2020'}
     try:
