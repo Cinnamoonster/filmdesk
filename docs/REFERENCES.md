@@ -46,7 +46,8 @@ FilmDesk does **not** copy proprietary LUTs or closed-source scanner profiles. W
 | **[scanlight](https://github.com/jackw01/scanlight)** | Jack Whittaker | Open Hardware / Open Source | DIY narrowband RGB LED backlight hardware/firmware for camera-scanning color negatives with reduced crosstalk. |
 | **[NegPy](https://github.com/marcinz606/NegPy)** | marcinz606 | Open Source | Python negative inversion with trichrome/narrowband support and tunable C-41 crosstalk matrices. |
 | **[color-neg-resources](https://github.com/abpy/color-neg-resources)** | Aaron Buchler | Open Source | Linear 32-bit float and ACEScg workflows for color negative inversion. |
-| **[colour-science/colour](https://github.com/colour-science/colour)** | Colour Developers | BSD-3-Clause | Comprehensive Python color science library (optional reference for cross-checking $\Delta E_{00}$ and spectral math). |
+| **[colour-science/colour](https://github.com/colour-science/colour)** | Colour Developers | BSD-3-Clause | Bundled `ColorChecker24` Pre/Post-Nov-2014 D50 Lab references & CIE 015:2018 standard illuminant SPDs (`D65`, `D55`, `D50`, `A`, `LED-B1/B3/B5`, `LED-RGB1`). |
+| **[rawtoaces-data](https://github.com/AcademySoftwareFoundation/rawtoaces-data)** | Academy Software Foundation (ASWF) | Apache-2.0 | Bundled 52 measured camera spectral sensitivity functions (380–780 nm, 5 nm) powering FilmDesk's `theoretical_prior` spectral unmixing diagnostics. |
 | **[Darktable `negadoctor`](https://docs.darktable.org/usermanual/development/en/module-reference/processing-modules/negadoctor/)** | Darktable Team | GPL-3.0 | Optical density inversion model and explicit unexposed film-base sampling workflow. |
 | **[Film-Scan-Converter](https://github.com/kaimonmok/Film-Scan-Converter)** | kaimonmok | Open Source | Camera-scanning linear negative conversion workflow. |
 

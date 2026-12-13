@@ -225,14 +225,50 @@ def _parse_cgats_lab(text: str) -> tuple[np.ndarray, str]:
     return lab, whitepoint
 
 
+_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+
+
+def list_builtin_colorchecker_references() -> list[dict[str, str]]:
+    """List built-in ColorChecker Classic 24 reference tables with provenance and license."""
+    items = [
+        {
+            "id": "cc24_after2014",
+            "label": "ColorChecker24 - After November 2014 (X-Rite / Calibrite D50 Lab)",
+            "illuminant": "D50",
+            "source": "colour-science/colour",
+            "license": "BSD-3-Clause",
+        },
+        {
+            "id": "cc24_before2014",
+            "label": "ColorChecker24 - Before November 2014 (Legacy Macbeth / X-Rite D50 Lab)",
+            "illuminant": "D50",
+            "source": "colour-science/colour",
+            "license": "BSD-3-Clause",
+        },
+        {
+            "id": "builtin_srgb_nominal_d65",
+            "label": "Nominal 8-bit sRGB D65 Reference (Legacy Quick-Start)",
+            "illuminant": "D65",
+            "source": "builtin",
+            "license": "MIT",
+        },
+    ]
+    return items
+
+
 def load_colorchecker_reference(path: str | Path | None = None) -> dict[str, Any]:
-    """Load a versioned ColorChecker 24 reference dataset (builtin nominal, JSON, or CGATS Lab).
+    """Load a versioned ColorChecker 24 reference dataset (builtin ID, JSON, or CGATS Lab).
+
+    Supported built-in IDs:
+        - "cc24_after2014": Official post-Nov-2014 X-Rite/Calibrite D50 Lab (colour-science, BSD-3-Clause)
+        - "cc24_before2014": Official pre-Nov-2014 Macbeth/X-Rite D50 Lab (colour-science, BSD-3-Clause)
+        - "builtin_srgb_nominal_d65" (or None): Legacy 8-bit sRGB D65 nominal values
 
     Returns dict with:
         reference_id, source, reference_sha256, illuminant, adaptation_method,
         ref_linear (24, 3), ref_lab_d65 (24, 3)
     """
-    if path is None:
+    if path is None or str(path).strip() == "builtin_srgb_nominal_d65":
         ref_lin = colorchecker_reference_linear()
         ref_lab = srgb_linear_to_lab(ref_lin)
         digest = hashlib.sha256(COLORCHECKER_SRGB_U8.tobytes()).hexdigest()
@@ -244,6 +280,27 @@ def load_colorchecker_reference(path: str | Path | None = None) -> dict[str, Any
             "adaptation_method": "none",
             "ref_linear": ref_lin,
             "ref_lab_d65": ref_lab,
+        }
+
+    ref_key = str(path).strip()
+    if ref_key in ("cc24_after2014", "cc24_before2014"):
+        cc_file = _DATA_DIR / "colorcheckers.json"
+        payload = json.loads(cc_file.read_text(encoding="utf-8"))
+        chart = payload["charts"][ref_key]
+        lab_d50 = np.asarray(chart["lab"], dtype=np.float64)
+        xyz_d50 = lab_to_xyz(lab_d50, D50_WHITE_XYZ)
+        xyz_d65 = bradford_adapt_xyz(xyz_d50, D50_WHITE_XYZ, D65_WHITE_XYZ)
+        ref_lin = np.clip(xyz_to_srgb_linear(xyz_d65), 1e-4, 1.0)
+        ref_lab_d65 = xyz_to_lab(xyz_d65, D65_WHITE_XYZ)
+        digest = hashlib.sha256(json.dumps(chart["lab"], separators=(",", ":")).encode("utf-8")).hexdigest()
+        return {
+            "reference_id": ref_key,
+            "source": f"{payload.get('source', 'colour-science/colour')} ({payload.get('license', 'BSD-3-Clause')})",
+            "reference_sha256": digest,
+            "illuminant": "D50",
+            "adaptation_method": "Bradford_D50_to_D65",
+            "ref_linear": ref_lin,
+            "ref_lab_d65": ref_lab_d65,
         }
 
     src = Path(path).expanduser().resolve()

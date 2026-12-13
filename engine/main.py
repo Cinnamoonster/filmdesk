@@ -63,7 +63,7 @@ def main() -> int:
     p_cal.add_argument("--val-chart", type=Path, default=None, help="可选：独立验证色卡线性 TIFF（不可与 --chart 相同）")
     p_cal.add_argument("--val-corners", default="", help="可选：独立验证色卡四角点坐标")
     p_cal.add_argument("--val-ev", type=float, default=0.0, help="独立验证色卡相对训练色卡的胶片曝光差（如 +1.0 / -1.0 EV）")
-    p_cal.add_argument("--ref", type=Path, default=None, help="可选：版本化色卡参考文件（JSON 或 CGATS Lab 文本）")
+    p_cal.add_argument("--ref", default=None, help="可选：色卡参考表 ID（cc24_after2014 / cc24_before2014 / builtin_srgb_nominal_d65）或本地 JSON/CGATS 文件路径")
     p_cal.add_argument("--model", choices=["matrix3x3", "poly2"], default="poly2")
     p_cal.add_argument("--film", default="", help="胶卷型号标注（如 Fujifilm C400）")
     p_cal.add_argument("--camera", default="", help="翻拍相机标注（如 Canon EOS 5D Mark II）")
@@ -77,7 +77,14 @@ def main() -> int:
     p_eval.add_argument("--chart", type=Path, required=True, help="待评测色卡线性 TIFF")
     p_eval.add_argument("--corners", required=True, help="色卡四角点坐标 'x0,y0;x1,y1;x2,y2;x3,y3'")
     p_eval.add_argument("--ev", type=float, default=0.0, help="待评测色卡相对标定基准的已知胶片曝光差（EV）")
-    p_eval.add_argument("--ref", type=Path, default=None, help="可选：版本化色卡参考文件（JSON 或 CGATS Lab 文本）")
+    p_eval.add_argument("--ref", default=None, help="可选：色卡参考表 ID（cc24_after2014 / cc24_before2014）或本地 JSON/CGATS 文件路径")
+
+    sub.add_parser("list-priors", help="列出内置的 52 款相机光谱灵敏度（Apache-2.0）、8 种标准光源与 3 套 ColorChecker 参考表")
+
+    p_sp = sub.add_parser("spectral-prior", help="基于公开相机 SSF 与标准背光 SPD 计算理论 C-41 解串扰矩阵（可对比白光 vs 窄带 RGB）")
+    p_sp.add_argument("--camera", required=True, help="相机型号或 ID（如 'Canon EOS 5D Mark II' / 'Nikon D850' / 'Sony ILCE-7M4'）")
+    p_sp.add_argument("--backlight", default="LED-B5", help="主背光标准光源 ID（默认 LED-B5）")
+    p_sp.add_argument("--compare", default="", help="可选：对比光源 ID（如 LED-RGB1）")
 
     args = parser.parse_args()
 
@@ -226,6 +233,30 @@ def main() -> int:
             reference=ref,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "list-priors":
+        from filmdesk_engine.color.colorimetry import list_builtin_colorchecker_references
+        from filmdesk_engine.color.spectral_prior import list_camera_ssfs, list_illuminants
+
+        out = {
+            "colorchecker_references": list_builtin_colorchecker_references(),
+            "illuminants": list_illuminants(),
+            "cameras_count": len(list_camera_ssfs()),
+            "cameras": list_camera_ssfs(),
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "spectral-prior":
+        from filmdesk_engine.color.spectral_prior import compute_spectral_unmix_prior
+
+        primary = compute_spectral_unmix_prior(args.camera, args.backlight)
+        if args.compare:
+            comp = compute_spectral_unmix_prior(args.camera, args.compare)
+            print(json.dumps({"primary": primary, "compare": comp}, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(primary, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "serve":

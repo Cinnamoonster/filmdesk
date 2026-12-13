@@ -52,6 +52,7 @@ PYTHONPATH=. .venv/bin/python main.py calibrate \
   --corners "120,80;1480,82;1475,980;118,976" \
   --val-chart /path/to/chart_0ev_val/mosaic.tif \
   --val-corners "125,84;1485,86;1480,984;122,980" \
+  --ref cc24_after2014 \
   --model poly2 \
   --film "Fujifilm C400" \
   --camera "Canon EOS 5D Mark II" \
@@ -60,7 +61,7 @@ PYTHONPATH=. .venv/bin/python main.py calibrate \
   --out ./c400_5d2.filmdesk_calib.json
 ```
 
-> 可通过 `--ref /path/to/ColorChecker24_After_Nov2014.txt` 导入官方 CGATS Lab 表或自定义 Lab JSON（自动执行 Bradford D50→D65 色适应并记录参考文件 SHA-256）。
+> 已内置 `cc24_after2014`（2014 年 11 月后现售 X-Rite / Calibrite 官方 D50 Lab）与 `cc24_before2014`（旧版 Macbeth / X-Rite D50 Lab，来自 `colour-science` BSD-3-Clause，自动执行 Bradford D50→D65 色适应），也支持传本地 CGATS 测量文件或自定义 Lab JSON 路径。另可运行 `main.py list-priors` 与 `main.py spectral-prior --camera "Canon EOS 5D Mark II" --backlight LED-B5 --compare LED-RGB1` 查看内置 52 款相机的理论光谱先验与白光/窄带串扰对比。
 
 命令会自动输出：
 - `c400_5d2.filmdesk_calib.json`：包含实测片基 $B_c$、拟合模型权重、交叉验证正则项、参考色表哈希、两种光源记录以及训练/验证 $\Delta E_{00}$ 指标；
