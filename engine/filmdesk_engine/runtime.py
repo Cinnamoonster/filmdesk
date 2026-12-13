@@ -24,12 +24,32 @@ from .color import (
     detect_darktable,
     estimate_dmin_from_file,
     export_xdr_pq_png,
+    generate_quick_negative_preview,
     render_fast_adjusted_preview,
     grade_with_darktable_preset,
     open_in_darktable,
 )
-from .color.calibration import file_sha256, load_calibration_profile, profile_sha256
+from .color.calibration import (
+    evaluate_calibration_patches,
+    file_sha256,
+    fit_calibration_profile,
+    format_calibration_report_md,
+    load_calibration_profile,
+    profile_sha256,
+    sample_colorchecker_patches,
+    sample_film_base_roi,
+    save_calibration_profile,
+)
+from .color.colorimetry import list_builtin_colorchecker_references, load_colorchecker_reference
 from .color.density_engine import clamp_adjustments, extract_roll_recipe
+from .color.spectral_prior import (
+    blend_unmix_matrix,
+    compute_optical_diagnostics,
+    compute_spectral_unmix_prior,
+    list_camera_ssfs,
+    list_illuminants,
+    match_camera_ssf,
+)
 from .color.xdr import _validate_luminance
 from .config import TOLERANCE_PRESETS, VisionThresholds, default_workspace_dir, lookup_profile
 from .session import (
@@ -135,6 +155,11 @@ class FilmDeskEngine:
         self.roll_lock_mode: str = "off"
         self.locked_roll_recipe: dict[str, Any] | None = None
         self.roll_lock_exposure: dict[str, Any] | None = None
+        self.roll_capture_guard: bool = True
+        self.spectral_prior_enabled: bool = False
+        self.spectral_prior_camera_id: str = ""
+        self.spectral_prior_backlight: str = "LED-B5"
+        self.spectral_prior_strength: float = 0.35
         self.calibration_profile_path: str = ""
         self.calibration_profile_sha256: str = ""
         self.calibration_profile_summary: dict[str, Any] | None = None
@@ -195,6 +220,7 @@ class FilmDeskEngine:
         self.fps: float = 0.0
 
         self.reset_session("135", 18.0, 4.75, 1.2, scan_mode=self.scan_mode)
+        self._load_roll_state()
         if auto_usb:
             self._try_auto_connect_usb()
         self.publish(reason="未连接相机" if self.mode == "idle" else "正在初始化…")
@@ -437,8 +463,15 @@ class FilmDeskEngine:
             "locked_dmin_source": self.locked_dmin_source,
             "roll_lock_mode": self.roll_lock_mode,
             "locked_roll_recipe": self.locked_roll_recipe,
+            "roll_lock_exposure": self.roll_lock_exposure,
+            "roll_capture_guard": self.roll_capture_guard,
             "roll_lock_warning": self._compute_roll_lock_warning(),
             "neutralize_highlights": self.neutralize_highlights,
+            "spectral_prior_enabled": self.spectral_prior_enabled,
+            "spectral_prior_camera_id": self._effective_spectral_camera_id(),
+            "spectral_prior_backlight": self.spectral_prior_backlight,
+            "spectral_prior_strength": self.spectral_prior_strength,
+            "optical_diagnostics": self._current_optical_diagnostics(),
             "calibration_profile_path": self.calibration_profile_path,
             "calibration_profile_sha256": self.calibration_profile_sha256,
             "calibration_profile_summary": self.calibration_profile_summary,
@@ -760,6 +793,7 @@ class FilmDeskEngine:
                     self.note = self.stitch_progress
                     self.publish()
                     try:
+                        prior_mat, prior_meta = self._active_spectral_prior_matrix()
                         grade_res = grade_with_darktable_preset(
                             out_file,
                             preset_id=self.darktable_preset,
@@ -770,6 +804,8 @@ class FilmDeskEngine:
                             neutralize_highlights=self.neutralize_highlights,
                             locked_recipe=self._active_locked_recipe(),
                             calibration_profile=self.calibration_profile_path or None,
+                            spectral_prior_matrix=prior_mat,
+                            spectral_prior_meta=prior_meta,
                             **self._grade_adjustments(),
                         )
                         self.last_graded_path = grade_res["output"]
@@ -783,12 +819,14 @@ class FilmDeskEngine:
                 if not graded_ok:
                     self.stitch_progress = f"已完成 {rel}，正在生成去橙罩正片预览…"
                     try:
+                        prior_mat, _ = self._active_spectral_prior_matrix()
                         prev_info = render_fast_adjusted_preview(
                             out_file, preset_id=self.darktable_preset, scanner_profile=self.scanner_profile,
                             flip_horizontal=self.flip_horizontal, locked_dmin=self.locked_dmin_rgb,
                             neutralize_highlights=self.neutralize_highlights,
                             locked_recipe=self._active_locked_recipe(),
                             calibration_profile=self.calibration_profile_path or None,
+                            spectral_prior_matrix=prior_mat,
                             **self._grade_adjustments(),
                         )
                         self.last_preview_path = prev_info["preview_path"]
@@ -895,12 +933,14 @@ class FilmDeskEngine:
             )
             crop = self.auto_crop if auto_crop is None else auto_crop
             if target:
+                prior_mat, _ = self._active_spectral_prior_matrix()
                 result = render_fast_adjusted_preview(
                     target, preset_id=self.darktable_preset, scanner_profile=self.scanner_profile,
                     flip_horizontal=self.flip_horizontal, locked_dmin=self.locked_dmin_rgb,
                     neutralize_highlights=self.neutralize_highlights,
                     locked_recipe=self._active_locked_recipe(),
                     calibration_profile=self.calibration_profile_path or None,
+                    spectral_prior_matrix=prior_mat,
                     auto_crop=crop, **controls,
                 )
                 self.last_preview_path = result["preview_path"]
@@ -995,6 +1035,322 @@ class FilmDeskEngine:
     def _active_locked_recipe(self) -> dict[str, Any] | None:
         return self.locked_roll_recipe if self.roll_lock_mode == "full" else None
 
+    def _roll_state_path(self) -> Path:
+        return self.workspace / "roll_state.json"
+
+    def _save_roll_state(self) -> None:
+        """Persist roll-lock, anti-drift binding, spectral prior & calibration settings across restarts."""
+        payload = {
+            "schema_version": 1,
+            "locked_dmin_rgb": self.locked_dmin_rgb,
+            "locked_dmin_source": self.locked_dmin_source,
+            "roll_lock_mode": self.roll_lock_mode,
+            "locked_roll_recipe": self.locked_roll_recipe,
+            "roll_lock_exposure": self.roll_lock_exposure,
+            "roll_capture_guard": self.roll_capture_guard,
+            "neutralize_highlights": self.neutralize_highlights,
+            "spectral_prior_enabled": self.spectral_prior_enabled,
+            "spectral_prior_camera_id": self.spectral_prior_camera_id,
+            "spectral_prior_backlight": self.spectral_prior_backlight,
+            "spectral_prior_strength": self.spectral_prior_strength,
+            "calibration_profile_path": self.calibration_profile_path,
+        }
+        try:
+            write_json_atomic(self._roll_state_path(), payload)
+        except OSError:
+            pass
+
+    def _load_roll_state(self) -> None:
+        """Restore persisted roll settings for the current workspace safely."""
+        self.locked_dmin_rgb = None
+        self.locked_dmin_source = ""
+        self.roll_lock_mode = "off"
+        self.locked_roll_recipe = None
+        self.roll_lock_exposure = None
+        self.roll_capture_guard = True
+        self.neutralize_highlights = True
+        self.spectral_prior_enabled = False
+        self.spectral_prior_camera_id = ""
+        self.spectral_prior_backlight = "LED-B5"
+        self.spectral_prior_strength = 0.35
+        self.calibration_profile_path = ""
+        self.calibration_profile_sha256 = ""
+        self.calibration_profile_summary = None
+
+        path = self._roll_state_path()
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        dmin = data.get("locked_dmin_rgb")
+        if isinstance(dmin, list) and len(dmin) == 3 and all(isinstance(v, (int, float)) and v > 1e-5 for v in dmin):
+            self.locked_dmin_rgb = [float(v) for v in dmin]
+        self.locked_dmin_source = str(data.get("locked_dmin_source") or "")
+        mode = str(data.get("roll_lock_mode") or "off")
+        self.roll_lock_mode = mode if mode in ("off", "dmin", "full") else "off"
+        if isinstance(data.get("locked_roll_recipe"), dict):
+            self.locked_roll_recipe = data["locked_roll_recipe"]
+        if isinstance(data.get("roll_lock_exposure"), dict):
+            self.roll_lock_exposure = data["roll_lock_exposure"]
+        if "roll_capture_guard" in data:
+            self.roll_capture_guard = bool(data["roll_capture_guard"])
+        if "neutralize_highlights" in data:
+            self.neutralize_highlights = bool(data["neutralize_highlights"])
+        self.spectral_prior_enabled = bool(data.get("spectral_prior_enabled", False))
+        self.spectral_prior_camera_id = str(data.get("spectral_prior_camera_id") or "")
+        bl = str(data.get("spectral_prior_backlight") or "LED-B5")
+        if bl in {x["id"] for x in list_illuminants()}:
+            self.spectral_prior_backlight = bl
+        try:
+            self.spectral_prior_strength = float(np.clip(float(data.get("spectral_prior_strength", 0.35)), 0.0, 1.0))
+        except (TypeError, ValueError):
+            self.spectral_prior_strength = 0.35
+
+        cpath = str(data.get("calibration_profile_path") or "")
+        if cpath and Path(cpath).is_file():
+            try:
+                cdata = load_calibration_profile(cpath)
+                digest = profile_sha256(cdata)
+                self.calibration_profile_path = str(Path(cpath).expanduser().resolve())
+                self.calibration_profile_sha256 = digest
+                self.calibration_profile_summary = {
+                    "source": self.calibration_profile_path,
+                    "profile_sha256": digest,
+                    "model": cdata["model"],
+                    "dmin": cdata["dmin"],
+                    "loocv_mean_de00": cdata.get("loocv_mean_de00"),
+                    "train_metrics": cdata.get("train_metrics"),
+                    "validation_metrics": cdata.get("validation_metrics"),
+                    "metadata": cdata.get("metadata"),
+                }
+            except Exception:
+                pass
+
+    def _effective_spectral_camera_id(self) -> str:
+        if self.spectral_prior_camera_id:
+            return match_camera_ssf(self.spectral_prior_camera_id) or ""
+        return match_camera_ssf(str(self.meta.get("model") or "")) or ""
+
+    def _current_optical_diagnostics(self) -> dict[str, Any]:
+        query = self.spectral_prior_camera_id or str(self.meta.get("model") or "")
+        return compute_optical_diagnostics(query, self.spectral_prior_backlight)
+
+    def _active_spectral_prior_matrix(self) -> tuple[list[list[float]] | None, dict[str, Any] | None]:
+        if not self.spectral_prior_enabled or self.calibration_profile_path:
+            return None, None
+        cam_id = self._effective_spectral_camera_id()
+        if not cam_id:
+            return None, None
+        prior = compute_spectral_unmix_prior(cam_id, self.spectral_prior_backlight)
+        blended = blend_unmix_matrix(prior["density_matrix"], self.spectral_prior_strength)
+        meta = {
+            "kind": "theoretical_prior",
+            "calibrated_on_real_film": False,
+            "camera_id": prior["camera_id"],
+            "camera_label": prior["camera_label"],
+            "camera_source": prior["camera_source"],
+            "backlight_id": prior["backlight_id"],
+            "backlight_label": prior["backlight_label"],
+            "strength": round(float(self.spectral_prior_strength), 4),
+        }
+        return blended, meta
+
+    def get_color_priors(self) -> dict[str, Any]:
+        return {
+            "cameras": list_camera_ssfs(),
+            "illuminants": list_illuminants(),
+            "colorchecker_references": list_builtin_colorchecker_references(),
+            "matched_camera_id": self._effective_spectral_camera_id(),
+            "backlight_id": self.spectral_prior_backlight,
+            "spectral_prior_enabled": self.spectral_prior_enabled,
+            "spectral_prior_camera_id": self.spectral_prior_camera_id,
+            "spectral_prior_strength": self.spectral_prior_strength,
+            "diagnostics": self._current_optical_diagnostics(),
+        }
+
+    def set_spectral_prior(
+        self,
+        *,
+        enabled: bool | None = None,
+        backlight_id: str | None = None,
+        camera_id: str | None = None,
+        camera_id_provided: bool = False,
+        strength: float | None = None,
+    ) -> dict[str, Any]:
+        if backlight_id is not None:
+            valid_ills = {x["id"] for x in list_illuminants()}
+            if backlight_id not in valid_ills:
+                raise ValueError(f"不支持的标准光源：{backlight_id}")
+            self.spectral_prior_backlight = backlight_id
+        if camera_id_provided:
+            if not camera_id:
+                self.spectral_prior_camera_id = ""
+            else:
+                matched = match_camera_ssf(camera_id)
+                if matched is None:
+                    raise ValueError(f"内置 52 款相机光谱库中找不到：{camera_id}")
+                self.spectral_prior_camera_id = matched
+        if strength is not None:
+            val = float(strength)
+            if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+                raise ValueError("光谱先验强度必须在 0.0–1.0 之间。")
+            self.spectral_prior_strength = round(val, 4)
+        if enabled is not None:
+            if enabled and not self._effective_spectral_camera_id():
+                raise ValueError("启用相机光谱先验前请先连接已内置 SSF 的相机，或手动选择一台相机型号。")
+            self.spectral_prior_enabled = bool(enabled)
+
+        self._save_roll_state()
+        target = self._resolve_active_mosaic()
+        if target and not self.joining:
+            try:
+                prior_mat, _ = self._active_spectral_prior_matrix()
+                prev = render_fast_adjusted_preview(
+                    target,
+                    preset_id=self.darktable_preset,
+                    scanner_profile=self.scanner_profile,
+                    flip_horizontal=self.flip_horizontal,
+                    locked_dmin=self.locked_dmin_rgb,
+                    neutralize_highlights=self.neutralize_highlights,
+                    locked_recipe=self._active_locked_recipe(),
+                    calibration_profile=self.calibration_profile_path or None,
+                    spectral_prior_matrix=prior_mat,
+                    **self._grade_adjustments(),
+                )
+                self.last_preview_path = prev["preview_path"]
+            except Exception:
+                pass
+        self.publish()
+        mat, meta = self._active_spectral_prior_matrix()
+        return {
+            "ok": True,
+            "spectral_prior_enabled": self.spectral_prior_enabled,
+            "spectral_prior_camera_id": self._effective_spectral_camera_id(),
+            "spectral_prior_backlight": self.spectral_prior_backlight,
+            "spectral_prior_strength": self.spectral_prior_strength,
+            "density_matrix": mat,
+            "spectral_prior": meta,
+            "diagnostics": self._current_optical_diagnostics(),
+        }
+
+    def set_roll_capture_guard(self, enabled: bool) -> dict[str, Any]:
+        self.roll_capture_guard = bool(enabled)
+        self._save_roll_state()
+        self.note = (
+            "已开启拍摄期防漂移硬拦截护栏：锁卷后禁止修改快门/ISO/光圈，拨盘漂移自动急停。"
+            if self.roll_capture_guard
+            else "已关闭拍摄期防漂移硬拦截（发生参数偏离时仍会显示警告）。"
+        )
+        self.publish()
+        return {"ok": True, "roll_capture_guard": self.roll_capture_guard}
+
+    def render_chart_preview(self, chart_path: str) -> dict[str, Any]:
+        src = Path(chart_path).expanduser().resolve()
+        if not src.is_file():
+            raise FileNotFoundError(f"找不到色卡线性 TIFF：{src}")
+        dst = self.workspace / ".chart_preview.jpg"
+        info = generate_quick_negative_preview(src, out_jpg=dst, max_width=1600)
+        w, h = info["mosaic_size"]
+        return {"ok": True, "preview_path": str(dst), "width": int(w), "height": int(h)}
+
+    def fit_colorchecker_chart(
+        self,
+        *,
+        base_path: str,
+        chart_path: str,
+        corners: list[list[float]] | list[tuple[float, float]],
+        val_chart_path: str | None = None,
+        val_corners: list[list[float]] | list[tuple[float, float]] | None = None,
+        val_ev: float = 0.0,
+        reference_id: str = "cc24_after2014",
+        model: str = "poly2",
+        film_stock: str = "",
+        camera_model: str = "",
+        scene_illuminant: str = "",
+        scan_backlight: str = "",
+        output_path: str | None = None,
+        activate: bool = True,
+    ) -> dict[str, Any]:
+        base_src = Path(base_path).expanduser().resolve()
+        chart_src = Path(chart_path).expanduser().resolve()
+        chart_hash = file_sha256(chart_src)
+        val_hash = None
+        if val_chart_path:
+            val_src = Path(val_chart_path).expanduser().resolve()
+            val_hash = file_sha256(val_src)
+            if val_hash == chart_hash:
+                raise ValueError("验证色卡与训练色卡文件内容完全相同（SHA-256 一致），不能用同一帧兼作训练与独立验证。")
+        else:
+            val_src = None
+
+        ref = load_colorchecker_reference(reference_id)
+        base_info = sample_film_base_roi(base_src)
+        train_pts = [(float(p[0]), float(p[1])) for p in corners]
+        train_patches, _ = sample_colorchecker_patches(chart_src, train_pts)
+
+        profile = fit_calibration_profile(
+            train_patches,
+            base_info["dmin"],
+            model=model,
+            film_stock=film_stock,
+            camera_model=camera_model or str(self.meta.get("model") or ""),
+            scene_illuminant=scene_illuminant,
+            scan_backlight=scan_backlight or self.spectral_prior_backlight,
+            reference=ref,
+        )
+        profile["inputs"] = {
+            "base_sha256": file_sha256(base_src),
+            "train_chart_sha256": chart_hash,
+            "val_chart_sha256": val_hash,
+        }
+        train_eval = evaluate_calibration_patches(train_patches, profile, reference=ref)
+        val_eval = None
+        if val_src is not None:
+            v_pts = [(float(p[0]), float(p[1])) for p in (val_corners or corners)]
+            val_patches, _ = sample_colorchecker_patches(val_src, v_pts)
+            val_eval = evaluate_calibration_patches(
+                val_patches,
+                profile,
+                exposure_ev_offset=float(val_ev),
+                exposure_source="recorded",
+                reference=ref,
+            )
+            profile["validation_metrics"] = {k: v for k, v in val_eval.items() if k != "per_patch"}
+
+        if output_path:
+            dst = Path(output_path).expanduser().resolve()
+        else:
+            slug = sanitize_label(film_stock or "film") or "film"
+            cal_dir = self.workspace / "calibrations"
+            cal_dir.mkdir(parents=True, exist_ok=True)
+            dst = cal_dir / f"{slug}_{make_stamp()}.filmdesk_calib.json"
+        saved = save_calibration_profile(profile, dst)
+        report_path = saved.with_name(f"{saved.stem}_report.md")
+        report_path.write_text(format_calibration_report_md(profile, train_eval, val_eval), encoding="utf-8")
+
+        activated = False
+        if activate:
+            self.set_calibration_profile(str(saved))
+            activated = True
+
+        return {
+            "ok": True,
+            "calibration_file": str(saved),
+            "profile_sha256": profile_sha256(profile),
+            "report_file": str(report_path),
+            "model": profile["model"],
+            "ridge": profile["ridge"],
+            "loocv_mean_de00": profile["loocv_mean_de00"],
+            "dmin": profile["dmin"],
+            "train_metrics": profile["train_metrics"],
+            "validation_metrics": profile.get("validation_metrics"),
+            "activated": activated,
+        }
+
     def _compute_roll_lock_warning(self) -> str:
         if self.roll_lock_mode == "off" or not self.roll_lock_exposure:
             return ""
@@ -1011,6 +1367,12 @@ class FilmDeskEngine:
             diffs.append(f"ISO {locked_iso} → {cur_iso}")
         elif bool(locked_iso) != bool(cur_iso):
             diffs.append(f"ISO {locked_iso or '未知'} → {cur_iso or '未知'}")
+        locked_ap = str(self.roll_lock_exposure.get("aperture") or "")
+        cur_ap = self._read_meta_field("aperture")
+        if locked_ap and cur_ap and locked_ap != cur_ap:
+            diffs.append(f"光圈 {locked_ap} → {cur_ap}")
+        elif bool(locked_ap) != bool(cur_ap):
+            diffs.append(f"光圈 {locked_ap or '未知'} → {cur_ap or '未知'}")
         locked_flat = bool(self.roll_lock_exposure.get("flat_field_active", False))
         cur_flat = bool(self.flat_field_path)
         if locked_flat != cur_flat:
@@ -1030,6 +1392,7 @@ class FilmDeskEngine:
             self.calibration_profile_path = ""
             self.calibration_profile_sha256 = ""
             self.calibration_profile_summary = None
+            self._save_roll_state()
             self.note = "已清除实测标定配置，恢复默认密度引擎。"
             self.publish()
             return {
@@ -1054,6 +1417,7 @@ class FilmDeskEngine:
         self.calibration_profile_path = resolved
         self.calibration_profile_sha256 = digest
         self.calibration_profile_summary = summary
+        self._save_roll_state()
         film = (data.get("metadata") or {}).get("film_stock") or Path(resolved).name
         self.note = f"已加载实测标定配置（{film} · {data['model']}），预览与 SDR 导出将直接启用 calibrated 引擎。"
         self.publish()
@@ -1066,6 +1430,7 @@ class FilmDeskEngine:
 
     def set_neutralize_highlights(self, enabled: bool) -> dict[str, Any]:
         self.neutralize_highlights = bool(enabled)
+        self._save_roll_state()
         self.note = (
             "已开启高光自动中和（默认中性白平衡策略）。"
             if self.neutralize_highlights
@@ -1100,6 +1465,7 @@ class FilmDeskEngine:
         capture_binding = {
             "shutter": self._read_meta_field("shutterspeed"),
             "iso": self._read_meta_field("iso"),
+            "aperture": self._read_meta_field("aperture"),
             "flat_field_active": bool(self.flat_field_path),
             "flat_field_sha256": self._flat_field_sha256(),
             "master_path": str(target_path) if target_path is not None else "",
@@ -1112,6 +1478,7 @@ class FilmDeskEngine:
                 self.roll_lock_mode = "dmin"
                 self.locked_roll_recipe = None
                 self.roll_lock_exposure = capture_binding
+                self._save_roll_state()
                 self.publish()
                 return {
                     "ok": True,
@@ -1142,6 +1509,7 @@ class FilmDeskEngine:
             self.locked_dmin_rgb = [round(float(x), 5) for x in recipe["dmin"]]
             self.locked_dmin_source = dmin_source
             self.last_dmin_rgb = self.locked_dmin_rgb
+            self._save_roll_state()
             self.note = (
                 f"已锁定整卷全套参数（片基：{dmin_source}；阶调参考：{source_label}），同卷跨格将零漂移一致出片。"
             )
@@ -1161,6 +1529,7 @@ class FilmDeskEngine:
         self.locked_roll_recipe = None
         self.roll_lock_exposure = capture_binding
         self.last_dmin_rgb = dmin
+        self._save_roll_state()
         self.note = f"已锁定整卷片基 Dmin（{' / '.join(f'{v:.3f}' for v in dmin)}），后续同卷画格将沿用同一片基。"
         self.publish()
         return {
@@ -1177,6 +1546,7 @@ class FilmDeskEngine:
         self.roll_lock_mode = "off"
         self.locked_roll_recipe = None
         self.roll_lock_exposure = None
+        self._save_roll_state()
         self.note = "已解除整卷锁定，恢复逐格自动测算。"
         self.publish()
         return {
@@ -1235,6 +1605,7 @@ class FilmDeskEngine:
         finally:
             self.operation_lock.release()
         try:
+            prior_mat, prior_meta = self._active_spectral_prior_matrix()
             res = grade_with_darktable_preset(
                 target,
                 preset_id=preset_id,
@@ -1245,6 +1616,8 @@ class FilmDeskEngine:
                 neutralize_highlights=self.neutralize_highlights,
                 locked_recipe=self._active_locked_recipe(),
                 calibration_profile=active_calib,
+                spectral_prior_matrix=prior_mat if active_calib is None else None,
+                spectral_prior_meta=prior_meta if active_calib is None else None,
                 **self._grade_adjustments(),
             )
             self.last_graded_path = res["output"]
@@ -1281,6 +1654,7 @@ class FilmDeskEngine:
             new_ws.mkdir(parents=True, exist_ok=True)
             self.workspace = new_ws
             self._detect_flat_field()
+            self._load_roll_state()
             self.note = f"已切换工作目录至 {self.workspace}"
             return
         if action == "set_thresholds":
@@ -1471,6 +1845,16 @@ class FilmDeskEngine:
             self.disarm()
             actual_val = ""
             field_name = str(cmd.get("name", ""))
+            if (
+                action == "set"
+                and self.roll_lock_mode != "off"
+                and self.roll_capture_guard
+                and field_name in ("shutterspeed", "iso", "aperture")
+                and not cmd.get("force")
+            ):
+                raise ValueError(
+                    f"当前已启用整卷防漂移锁，禁止修改 {field_name} 以免同卷曝光漂移；请先解除锁卷或关闭防漂移护栏。"
+                )
             if action == "set":
                 actual_val = self.cam.set_value(field_name, str(cmd["value"]))
                 if field_name == "iso":
@@ -1685,6 +2069,17 @@ class FilmDeskEngine:
     ) -> None:
         if self.joining:
             raise ValueError("拼接或导出期间不可拍摄。")
+        if self.roll_lock_mode != "off" and self.roll_capture_guard:
+            # On tile #1 of a USB frame, refresh camera fields once to catch physical dial bumps.
+            if self.mode == "usb" and self.cam is not None and not self.history:
+                try:
+                    self.meta = self.cam.info()
+                except Exception:
+                    pass
+            drift_warn = self._compute_roll_lock_warning()
+            if drift_warn:
+                self.disarm(f"防漂移拦截 · {drift_warn}")
+                raise RuntimeError(f"防漂移拦截：{drift_warn}")
         pf = None
         if self.mode == "usb" and self.cam is not None and hasattr(self.cam, "preflight_capture"):
             cached_f = (self.meta.get("fields") or None) if self.history else None
@@ -1752,6 +2147,14 @@ class FilmDeskEngine:
                 res, brackets = camera.capture_bracket(
                     stem, bracket_count=self.bracket_count, step_ev=self.bracket_step_ev,
                     on_step=on_step, **kwargs)
+            if self.mode == "usb" and self.cam is not None and self.roll_lock_mode != "off" and self.roll_capture_guard:
+                try:
+                    self.meta = self.cam.info()
+                    post_warn = self._compute_roll_lock_warning()
+                    if post_warn:
+                        self.disarm(f"包围后快门未回位 · {post_warn}")
+                except Exception:
+                    pass
         elif self.mode == "usb":
             assert self.cam is not None
             try:

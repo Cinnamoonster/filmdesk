@@ -765,6 +765,8 @@ def grade_with_darktable_preset(
     neutralize_highlights: bool = True,
     locked_recipe: dict[str, Any] | None = None,
     calibration_profile: str | Path | dict[str, Any] | None = None,
+    spectral_prior_matrix: list[list[float]] | Any = None,
+    spectral_prior_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Zero-touch automated film inversion & export using built-in film stock presets.
 
@@ -788,6 +790,8 @@ def grade_with_darktable_preset(
             neutralize_highlights=neutralize_highlights,
             locked_recipe=locked_recipe,
             calibration_profile=calibration_profile,
+            spectral_prior_matrix=spectral_prior_matrix,
+            spectral_prior_meta=spectral_prior_meta,
         )
 
     info = detect_darktable()

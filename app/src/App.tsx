@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ExternalLink, X } from "lucide-react";
 import { FilmDeskClient, openFolderNative, pickDirectoryNative, resolveEngineConnection } from "./api/client";
 import { CalibrationPanel } from "./components/CalibrationPanel";
+import { ChartCalibrationModal } from "./components/ChartCalibrationModal";
 import { ControlPanel } from "./components/ControlPanel";
 import { LiveViewport } from "./components/LiveViewport";
 import { ProbeModal } from "./components/ProbeModal";
@@ -10,6 +11,7 @@ import { StitchPanel } from "./components/StitchPanel";
 import { TopBar, WorkspaceTab } from "./components/TopBar";
 import type {
   CameraDevice,
+  ColorPriorsInfo,
   ConflictProcess,
   DarktableStatus,
   EnginePacket,
@@ -56,6 +58,8 @@ export default function App() {
   const [darktable, setDarktable] = useState<DarktableStatus | null>(null);
   const [presets, setPresets] = useState<FilmStockPreset[]>([]);
   const [scannerProfiles, setScannerProfiles] = useState<ScannerProfile[]>([]);
+  const [priors, setPriors] = useState<ColorPriorsInfo | null>(null);
+  const [chartWizardOpen, setChartWizardOpen] = useState(false);
   const [previewRev, setPreviewRev] = useState<number>(1);
   const [errorBanner, setErrorBanner] = useState<string>("");
   const [toast, setToast] = useState<{ text: string; file?: string } | null>(null);
@@ -91,11 +95,12 @@ export default function App() {
     const cli = clientRef.current;
     if (!cli) return;
     try {
-      const [sessRes, devRes, dtRes, presetRes] = await Promise.all([
+      const [sessRes, devRes, dtRes, presetRes, priorsRes] = await Promise.all([
         cli.fetchSessions(),
         cli.fetchDevices(),
         cli.fetchDarktableStatus(),
         cli.fetchDarktablePresets(),
+        cli.fetchColorPriors().catch(() => null),
       ]);
       setSessions(sessRes.sessions);
       setDevices(devRes.devices);
@@ -104,6 +109,9 @@ export default function App() {
       setPresets(presetRes.presets);
       if (presetRes.scanner_profiles) {
         setScannerProfiles(presetRes.scanner_profiles);
+      }
+      if (priorsRes) {
+        setPriors(priorsRes);
       }
     } catch {
       // ignore transient errors during reconnect
@@ -434,6 +442,15 @@ export default function App() {
         <main className="center-stage">
           {!isStudio ? (
             <>
+              {packet?.roll_lock_warning && (
+                <div
+                  className="note-box danger"
+                  style={{ marginBottom: 8, fontSize: 12.5, fontWeight: 600 }}
+                >
+                  ⚠ 拍摄防漂移告警：{packet.roll_lock_warning}
+                  {packet.roll_capture_guard !== false && "（已启用防漂移硬拦截，开拍前将自动阻止快门）"}
+                </div>
+              )}
               <LiveViewport
                 packet={packet}
                 frameUrl={frameUrl}
@@ -455,6 +472,7 @@ export default function App() {
               {activeTab === "calib" && (
                 <CalibrationPanel
                   packet={packet}
+                  priors={priors}
                   onDetectPerfs={() => runCmd({ cmd: "cal", pitch: packet?.pitch ?? 4.75 })}
                   onFlatField={async (clear) => {
                     const cli = clientRef.current;
@@ -464,6 +482,56 @@ export default function App() {
                       if (clear) await cli.clearFlatField();
                       else await cli.buildFlatField();
                       setToast({ text: clear ? "已清除平场母版。" : "已启用平场暗角校正，重新拼接后生效。" });
+                    } catch (err) {
+                      setErrorBanner(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onLockRollBase={async () => {
+                    const cli = clientRef.current;
+                    if (!cli) return;
+                    setErrorBanner("");
+                    try {
+                      const res = await cli.lockRollDmin(undefined, "dmin");
+                      if (res?.ok) {
+                        setToast({
+                          text: `已锁定本卷实测片基 B（${res.locked_dmin_rgb.map((v) => v.toFixed(3)).join(" / ")}），已自动开启防漂移绑定。`,
+                        });
+                      }
+                    } catch (err) {
+                      setErrorBanner(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onClearRollLock={async () => {
+                    const cli = clientRef.current;
+                    if (!cli) return;
+                    setErrorBanner("");
+                    try {
+                      await cli.clearRollDmin();
+                      setToast({ text: "已解除整卷锁定。" });
+                    } catch (err) {
+                      setErrorBanner(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onToggleRollGuard={async (enabled) => {
+                    const cli = clientRef.current;
+                    if (!cli) return;
+                    setErrorBanner("");
+                    try {
+                      await cli.setRollCaptureGuard(enabled);
+                      setToast({ text: enabled ? "已开启拍摄期防漂移硬拦截护栏。" : "已关闭防漂移硬拦截（仍会显示告警）。" });
+                    } catch (err) {
+                      setErrorBanner(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onUpdateSpectralPrior={async (patch) => {
+                    const cli = clientRef.current;
+                    if (!cli) return;
+                    setErrorBanner("");
+                    try {
+                      await cli.setSpectralPrior(patch);
+                      const refreshed = await cli.fetchColorPriors().catch(() => null);
+                      if (refreshed) setPriors(refreshed);
+                      setPreviewRev((n) => n + 1);
                     } catch (err) {
                       setErrorBanner(err instanceof Error ? err.message : String(err));
                     }
@@ -595,6 +663,20 @@ export default function App() {
                   setErrorBanner(err instanceof Error ? err.message : String(err));
                 }
               }}
+              onOpenChartWizard={() => setChartWizardOpen(true)}
+              onUpdateSpectralPrior={async (patch) => {
+                const cli = clientRef.current;
+                if (!cli) return;
+                setErrorBanner("");
+                try {
+                  await cli.setSpectralPrior(patch);
+                  const refreshed = await cli.fetchColorPriors().catch(() => null);
+                  if (refreshed) setPriors(refreshed);
+                  setPreviewRev((n) => n + 1);
+                } catch (err) {
+                  setErrorBanner(err instanceof Error ? err.message : String(err));
+                }
+              }}
               onSelectPreset={(presetId) => runCmd({ cmd: "set_darktable_preset", preset_id: presetId })}
               onToggleAutoGrade={(enabled) => runCmd({ cmd: "set_auto_grade_darktable", enabled })}
               onGradePreset={async (presetId, format) => {
@@ -704,6 +786,24 @@ export default function App() {
         onRunProbe={handleRunProbe}
         onReleaseUsb={handleReleaseUsb}
       />
+
+      {chartWizardOpen && (
+        <ChartCalibrationModal
+          client={clientRef.current}
+          priors={priors}
+          defaultCameraModel={String(packet?.model?.model || "")}
+          defaultBacklight={packet?.spectral_prior_backlight || "LED-B5"}
+          defaultChartPath={packet?.active_mosaic || packet?.last_hdr_mosaic || packet?.last_mosaic || ""}
+          onClose={() => setChartWizardOpen(false)}
+          onActivated={(res) => {
+            setPreviewRev((n) => n + 1);
+            setToast({
+              text: `已生成并启用实测标定（${res.model} · 训练 ΔE₀₀=${res.train_metrics.mean_de00.toFixed(2)}）`,
+              file: res.calibration_file,
+            });
+          }}
+        />
+      )}
     </div>
   );
 }

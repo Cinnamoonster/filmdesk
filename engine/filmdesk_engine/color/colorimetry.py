@@ -290,7 +290,9 @@ def load_colorchecker_reference(path: str | Path | None = None) -> dict[str, Any
         lab_d50 = np.asarray(chart["lab"], dtype=np.float64)
         xyz_d50 = lab_to_xyz(lab_d50, D50_WHITE_XYZ)
         xyz_d65 = bradford_adapt_xyz(xyz_d50, D50_WHITE_XYZ, D65_WHITE_XYZ)
-        ref_lin = np.clip(xyz_to_srgb_linear(xyz_d65), 1e-4, 1.0)
+        # Floor negative out-of-sRGB-gamut channels (e.g. post-2014 Cyan R<0) at 0.002 so
+        # log10 regression is not pulled by extreme -4.0 outliers.
+        ref_lin = np.clip(xyz_to_srgb_linear(xyz_d65), 0.002, 1.0)
         ref_lab_d65 = xyz_to_lab(xyz_d65, D65_WHITE_XYZ)
         digest = hashlib.sha256(json.dumps(chart["lab"], separators=(",", ":")).encode("utf-8")).hexdigest()
         return {

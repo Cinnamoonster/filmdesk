@@ -338,6 +338,7 @@ def analyze_density_params(
     tint: float = 0.0,
     neutralize_highlights: bool = True,
     locked_recipe: dict[str, Any] | None = None,
+    spectral_prior_matrix: list[list[float]] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Analyze a linear float32 subsample and compute density-domain inversion parameters."""
     if scanner_profile not in SCANNER_PROFILES:
@@ -450,6 +451,17 @@ def analyze_density_params(
     if holder_keep_sub is not None:
         mask_sub = mask_sub * holder_keep_sub
 
+    if spectral_prior_matrix is not None:
+        mat = np.asarray(spectral_prior_matrix, dtype=np.float32)
+        if mat.shape != (3, 3) or not np.isfinite(mat).all():
+            raise ValueError("spectral_prior_matrix 必须为 3×3 有限矩阵。")
+        rsums = np.sum(mat, axis=1, keepdims=True)
+        mat = mat / np.where(np.abs(rsums) > 1e-6, rsums, 1.0)
+        matrix_source = "theoretical_prior"
+    else:
+        mat = np.asarray(prof["density_matrix"], dtype=np.float32)
+        matrix_source = "empirical_scanner"
+
     return {
         "scanner_profile": scanner_profile,
         "scanner_label": prof["label"],
@@ -460,7 +472,8 @@ def analyze_density_params(
         "d_floor": d_floor,
         "slope": slope,
         "d_white": float(d_white),
-        "density_matrix": np.asarray(prof["density_matrix"], dtype=np.float32),
+        "density_matrix": mat,
+        "matrix_source": matrix_source,
         "gamma": gamma,
         "shoulder": float(prof["shoulder"]),
         "toe": float(prof["toe"]),
@@ -622,6 +635,7 @@ def _preview_base(
     neutralize_highlights: bool = True,
     locked_recipe_key: tuple | None = None,
     calib_cache_key: tuple | None = None,
+    prior_matrix_key: tuple | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[float]]:
     """Reuse only the last neutral inversion. Source mtime invalidates a re-stitched mosaic."""
     from .calibration import apply_calibration_profile
@@ -648,6 +662,7 @@ def _preview_base(
             "slope": list(locked_recipe_key[2]),
             "d_white": float(locked_recipe_key[3]),
         }
+    prior_mat = [list(r) for r in prior_matrix_key] if (calib_dict is None and prior_matrix_key is not None) else None
     params = analyze_density_params(
         sub[::step, ::step],
         scanner_profile=scanner_profile,
@@ -655,6 +670,7 @@ def _preview_base(
         locked_dmin=calib_dict["dmin"] if calib_dict is not None else locked_dmin,
         neutralize_highlights=neutralize_highlights,
         locked_recipe=locked_recipe_dict,
+        spectral_prior_matrix=prior_mat,
     )
     mask = cv.resize(params["mask_sub"], (w, h), interpolation=cv.INTER_LINEAR)
     if calib_dict is not None:
@@ -689,6 +705,7 @@ def render_fast_adjusted_preview(
     neutralize_highlights: bool = True,
     locked_recipe: dict[str, Any] | None = None,
     calibration_profile: str | Path | dict[str, Any] | None = None,
+    spectral_prior_matrix: list[list[float]] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Render a live positive JPEG without touching full-resolution deliverables."""
     from .calibration import load_calibration_profile
@@ -703,6 +720,11 @@ def render_fast_adjusted_preview(
             tuple(float(x) for x in cdata["dmin"]),
             tuple(tuple(float(v) for v in row) for row in cdata["weights"]),
         )
+    prior_key = (
+        tuple(tuple(round(float(v), 6) for v in row) for row in np.asarray(spectral_prior_matrix).tolist())
+        if (calib_key is None and spectral_prior_matrix is not None)
+        else None
+    )
     base, mask, dmin = _preview_base(
         src,
         src.stat().st_mtime_ns,
@@ -712,6 +734,7 @@ def render_fast_adjusted_preview(
         bool(neutralize_highlights),
         _recipe_cache_key(locked_recipe),
         calib_key,
+        prior_key,
     )
     h, w = mask.shape
     box = compute_auto_crop_box(mask, w, h) if auto_crop else None
@@ -752,6 +775,8 @@ def grade_with_density_engine(
     neutralize_highlights: bool = True,
     locked_recipe: dict[str, Any] | None = None,
     calibration_profile: str | Path | dict[str, Any] | None = None,
+    spectral_prior_matrix: list[list[float]] | np.ndarray | None = None,
+    spectral_prior_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Strip-streamed 16-bit TIFF or 95% JPEG export using our density-domain engine or measured calibration profile."""
     from .calibration import apply_calibration_profile, load_calibration_profile
@@ -788,6 +813,7 @@ def grade_with_density_engine(
         tint=tint,
         neutralize_highlights=neutralize_highlights,
         locked_recipe=None if calib_data is not None else locked_recipe,
+        spectral_prior_matrix=None if calib_data is not None else spectral_prior_matrix,
     )
 
     if output_path:
@@ -867,6 +893,8 @@ def grade_with_density_engine(
         "schema_version": 2,
         "engine_version": __version__,
         "engine": "calibrated" if calib_data is not None else "density",
+        "matrix_source": "calibrated" if calib_data is not None else params.get("matrix_source", "empirical_scanner"),
+        "spectral_prior": None if calib_data is not None else (spectral_prior_meta if spectral_prior_matrix is not None else None),
         "source": str(src),
         "input_sha256": file_sha256(src),
         "output": str(dst),
@@ -926,6 +954,7 @@ def grade_with_density_engine(
     return {
         "ok": True,
         "engine": "calibrated" if calib_data is not None else "density",
+        "matrix_source": "calibrated" if calib_data is not None else params.get("matrix_source", "empirical_scanner"),
         "scanner_profile": scanner_profile,
         "scanner_label": params["scanner_label"],
         "preset_id": preset_id,

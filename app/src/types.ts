@@ -232,8 +232,22 @@ export interface EnginePacket {
   locked_dmin_source?: string;
   roll_lock_mode?: "off" | "dmin" | "full";
   locked_roll_recipe?: Record<string, unknown> | null;
+  roll_lock_exposure?: {
+    shutter?: string;
+    iso?: string;
+    aperture?: string;
+    flat_field_active?: boolean;
+    flat_field_sha256?: string;
+    master_path?: string;
+  } | null;
+  roll_capture_guard?: boolean;
   roll_lock_warning?: string;
   neutralize_highlights?: boolean;
+  spectral_prior_enabled?: boolean;
+  spectral_prior_camera_id?: string;
+  spectral_prior_backlight?: string;
+  spectral_prior_strength?: number;
+  optical_diagnostics?: OpticalDiagnostics | null;
   calibration_profile_path?: string;
   calibration_profile_sha256?: string;
   calibration_profile_summary?: {
@@ -344,6 +358,82 @@ export interface ScannerProfile {
   short_label: string;
   subtitle: string;
   description: string;
+}
+
+export interface OpticalDiagnostics {
+  matched_camera_id: string;
+  camera_label?: string;
+  backlight_id: string;
+  backlight_label?: string;
+  base_rgb_ratio?: number[];
+  blue_loss_ev?: number | null;
+  advice?: string;
+}
+
+export interface CameraSsfMeta {
+  id: string;
+  manufacturer: string;
+  model: string;
+  document_creator: string;
+  license: string;
+}
+
+export interface IlluminantMeta {
+  id: string;
+  label: string;
+}
+
+export interface ColorCheckerRefMeta {
+  id: string;
+  label: string;
+  illuminant: string;
+  source: string;
+  license: string;
+}
+
+export interface ColorPriorsInfo {
+  cameras: CameraSsfMeta[];
+  illuminants: IlluminantMeta[];
+  colorchecker_references: ColorCheckerRefMeta[];
+  matched_camera_id: string;
+  backlight_id: string;
+  spectral_prior_enabled: boolean;
+  spectral_prior_camera_id: string;
+  spectral_prior_strength: number;
+  diagnostics: OpticalDiagnostics | null;
+}
+
+export interface ChartFitMetrics {
+  mean_de00: number;
+  median_de00: number;
+  p95_de00: number;
+  max_de00: number;
+  neutral_mean_de00: number;
+  skin_mean_de00: number;
+  out_of_gamut_patches?: number;
+  exposure_ev_offset?: number;
+  ev_normalized?: {
+    mean_de00: number;
+    median_de00: number;
+    p95_de00: number;
+    max_de00: number;
+    neutral_mean_de00: number;
+    skin_mean_de00: number;
+  };
+}
+
+export interface ChartFitResponse {
+  ok: boolean;
+  calibration_file: string;
+  profile_sha256: string;
+  report_file: string;
+  model: string;
+  ridge: number;
+  loocv_mean_de00: number | null;
+  dmin: number[];
+  train_metrics: ChartFitMetrics;
+  validation_metrics?: ChartFitMetrics | null;
+  activated?: boolean;
 }
 
 export interface EngineConnection {

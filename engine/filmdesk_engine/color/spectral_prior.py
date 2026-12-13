@@ -188,3 +188,76 @@ def compute_spectral_unmix_prior(
         "off_diagonal_energy": round(off_diag_energy, 5),
         "nonlinearity_rms_d": round(nonlin_rms, 5),
     }
+
+
+def blend_unmix_matrix(
+    matrix: list[list[float]] | np.ndarray,
+    strength: float,
+) -> list[list[float]]:
+    """Damp a theoretical 3x3 unmixing matrix toward identity while keeping row sums strictly 1.0."""
+    alpha = float(np.clip(float(strength), 0.0, 1.0))
+    m = np.asarray(matrix, dtype=np.float64)
+    if m.shape != (3, 3) or not np.isfinite(m).all():
+        raise ValueError("光谱先验矩阵必须为 3×3 有限数值。")
+    blended = np.eye(3, dtype=np.float64) + alpha * (m - np.eye(3, dtype=np.float64))
+    row_sums = np.sum(blended, axis=1, keepdims=True)
+    blended = blended / np.where(np.abs(row_sums) > 1e-9, row_sums, 1.0)
+    return [[round(float(v), 6) for v in row] for row in blended.tolist()]
+
+
+def compute_optical_diagnostics(
+    camera_query: str | None,
+    backlight_id: str = "LED-B5",
+) -> dict[str, Any]:
+    """Estimate theoretical unexposed orange-mask R:G:B ratio and blue-channel EV attenuation."""
+    ill_bundle = _load_illuminant_bundle()
+    if backlight_id not in ill_bundle["illuminants"]:
+        backlight_id = "LED-B5"
+    ill_entry = ill_bundle["illuminants"][backlight_id]
+    cam_id = match_camera_ssf(camera_query or "")
+    if cam_id is None:
+        return {
+            "matched_camera_id": "",
+            "camera_label": "",
+            "backlight_id": backlight_id,
+            "backlight_label": ill_entry["label"],
+            "base_rgb_ratio": None,
+            "blue_loss_ev": None,
+            "advice": "当前机身尚未命中内置 52 款相机光谱库，可手动选择相近传感器型号或继续使用默认密度引擎。",
+        }
+
+    cam_bundle = _load_camera_ssf_bundle()
+    wl = np.asarray(cam_bundle["wavelengths_nm"], dtype=np.float64)
+    cam_entry = cam_bundle["cameras"][cam_id]
+    ssf = np.maximum(np.asarray(cam_entry["rgb"], dtype=np.float64), 0.0)
+    spd = np.maximum(np.asarray(ill_entry["spd"], dtype=np.float64), 0.0)
+    _, d_base = _generic_c41_dye_basis(wl)
+    base_rgb = np.sum((spd[:, None] * ssf) * np.power(10.0, -d_base[:, None]), axis=0)
+    r_val = max(float(base_rgb[0]), 1e-12)
+    ratio = [round(float(base_rgb[c] / r_val), 4) for c in range(3)]
+    blue_loss_ev = float(np.log2(r_val / max(float(base_rgb[2]), 1e-12)))
+
+    if blue_loss_ev >= 2.8:
+        advice = (
+            f"当前灯板 {backlight_id} 偏暖，透过橙色片基后蓝通道理论衰减约 {blue_loss_ev:.2f} EV（暗部易噪）；"
+            "建议改用高显指日光白光灯板（LED-B5 6500K）或开启 HDR 3 档包围补偿蓝通道动态范围。"
+        )
+    elif blue_loss_ev >= 2.0:
+        advice = (
+            f"当前灯板 {backlight_id} 下蓝通道理论衰减约 {blue_loss_ev:.2f} EV，属于白光翻拍正常范围；"
+            "建议保持 ETTR 测光并固定本卷快门与片基。"
+        )
+    else:
+        advice = (
+            f"当前灯板 {backlight_id} 对蓝通道友好（理论衰减仅 {blue_loss_ev:.2f} EV），有利于保留橙色片基下的蓝层信噪比。"
+        )
+
+    return {
+        "matched_camera_id": cam_id,
+        "camera_label": f"{cam_entry.get('manufacturer', '')} {cam_entry.get('model', '')}".strip(),
+        "backlight_id": backlight_id,
+        "backlight_label": ill_entry["label"],
+        "base_rgb_ratio": ratio,
+        "blue_loss_ev": round(blue_loss_ev, 3),
+        "advice": advice,
+    }

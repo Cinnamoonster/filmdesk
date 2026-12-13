@@ -150,6 +150,37 @@ class CalibrationProfilePayload(BaseModel):
     path: str | None = None
 
 
+class SpectralPriorPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool | None = None
+    backlight_id: str | None = None
+    camera_id: str | None = None
+    strength: float | None = None
+
+
+class ChartPreviewPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    chart_path: str
+
+
+class ChartFitPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    base_path: str
+    chart_path: str
+    corners: list[list[float]]
+    val_chart_path: str | None = None
+    val_corners: list[list[float]] | None = None
+    val_ev: float = 0.0
+    reference_id: str = "cc24_after2014"
+    model: str = "poly2"
+    film_stock: str = ""
+    camera_model: str = ""
+    scene_illuminant: str = ""
+    scan_backlight: str = ""
+    output_path: str | None = None
+    activate: bool = True
+
+
 class ScannerProfilePayload(BaseModel):
     scanner_profile: str
 
@@ -334,6 +365,74 @@ def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
         require_token(x_desk)
         try:
             return engine.set_calibration_profile(payload.path)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/color/priors")
+    def get_color_priors(x_desk: str | None = Header(default=None)) -> dict[str, Any]:
+        require_token(x_desk)
+        return engine.get_color_priors()
+
+    @app.post("/api/color/spectral-prior")
+    def set_spectral_prior(
+        payload: SpectralPriorPayload,
+        x_desk: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        require_token(x_desk)
+        try:
+            return engine.set_spectral_prior(
+                enabled=payload.enabled,
+                backlight_id=payload.backlight_id,
+                camera_id=payload.camera_id,
+                camera_id_provided="camera_id" in payload.model_fields_set,
+                strength=payload.strength,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/color/roll-guard")
+    def set_roll_capture_guard(
+        payload: TogglePayload,
+        x_desk: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        require_token(x_desk)
+        return engine.set_roll_capture_guard(payload.enabled)
+
+    @app.post("/api/calibration/chart-preview")
+    async def render_chart_preview(
+        payload: ChartPreviewPayload,
+        x_desk: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        require_token(x_desk)
+        try:
+            return await asyncio.to_thread(engine.render_chart_preview, payload.chart_path)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/calibration/fit-chart")
+    async def fit_colorchecker_chart(
+        payload: ChartFitPayload,
+        x_desk: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        require_token(x_desk)
+        try:
+            return await asyncio.to_thread(
+                engine.fit_colorchecker_chart,
+                base_path=payload.base_path,
+                chart_path=payload.chart_path,
+                corners=payload.corners,
+                val_chart_path=payload.val_chart_path,
+                val_corners=payload.val_corners,
+                val_ev=payload.val_ev,
+                reference_id=payload.reference_id,
+                model=payload.model,
+                film_stock=payload.film_stock,
+                camera_model=payload.camera_model,
+                scene_illuminant=payload.scene_illuminant,
+                scan_backlight=payload.scan_backlight,
+                output_path=payload.output_path,
+                activate=payload.activate,
+            )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

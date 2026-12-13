@@ -35,6 +35,13 @@ interface StitchPanelProps {
   onClearRollDmin: () => void;
   onToggleNeutralizeHighlights: (enabled: boolean) => void;
   onSelectCalibrationProfile: (path: string | null) => void;
+  onOpenChartWizard: () => void;
+  onUpdateSpectralPrior: (patch: {
+    enabled?: boolean;
+    backlight_id?: string;
+    camera_id?: string | null;
+    strength?: number;
+  }) => Promise<void>;
   onSelectPreset: (presetId: string) => void;
   onToggleAutoGrade: (enabled: boolean) => void;
   onGradePreset: (presetId: string, format: "tiff16" | "jpeg") => void;
@@ -99,6 +106,8 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
   onClearRollDmin,
   onToggleNeutralizeHighlights,
   onSelectCalibrationProfile,
+  onOpenChartWizard,
+  onUpdateSpectralPrior,
   onSelectPreset,
   onToggleAutoGrade,
   onGradePreset,
@@ -472,56 +481,138 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
               />
               自动中和高光色偏（取消勾选固定斜率为 1；配合实测片基可更好保留环境色）
             </label>
-            <div className="spread" style={{ gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
-              <span className="muted" style={{ fontSize: 11.5 }}>
-                {packet.calibration_profile_path ? (
-                  <>
-                    <strong style={{ color: "var(--accent)" }}>实测标定 (calibrated)</strong>
-                    <span className="mono" style={{ marginLeft: 5, fontSize: 11 }}>
+            <div
+              style={{
+                borderTop: "1px solid var(--border)",
+                paddingTop: 6,
+                marginTop: 2,
+                display: "flex",
+                flexDirection: "column",
+                gap: 5,
+              }}
+            >
+              <div className="spread" style={{ gap: 6, flexWrap: "wrap" }}>
+                <span className="muted" style={{ fontSize: 11.5 }}>
+                  色彩引擎模式：
+                  <strong style={{ color: "var(--accent)", marginLeft: 4 }}>
+                    {packet.calibration_profile_path
+                      ? "③ 实测色卡标定 (calibrated)"
+                      : packet.spectral_prior_enabled
+                      ? "② 相机光谱先验 (theoretical_prior)"
+                      : "① 经验风格 (density)"}
+                  </strong>
+                </span>
+                <div className="row" style={{ gap: 4 }}>
+                  <button
+                    type="button"
+                    className={!packet.calibration_profile_path && !packet.spectral_prior_enabled ? "accent" : "ghost"}
+                    disabled={lock}
+                    style={{ padding: "2px 6px", fontSize: 11 }}
+                    onClick={async () => {
+                      if (packet.calibration_profile_path) onSelectCalibrationProfile(null);
+                      if (packet.spectral_prior_enabled) await onUpdateSpectralPrior({ enabled: false });
+                    }}
+                  >
+                    经验风格
+                  </button>
+                  <button
+                    type="button"
+                    className={!packet.calibration_profile_path && packet.spectral_prior_enabled ? "accent" : "ghost"}
+                    disabled={lock}
+                    style={{ padding: "2px 6px", fontSize: 11 }}
+                    title="使用内置 52 款相机实测 SSF + CIE 灯板光谱推导理论解串扰矩阵（非实拍标定）"
+                    onClick={async () => {
+                      if (packet.calibration_profile_path) onSelectCalibrationProfile(null);
+                      await onUpdateSpectralPrior({ enabled: true });
+                    }}
+                  >
+                    光谱先验
+                  </button>
+                  <button
+                    type="button"
+                    className={packet.calibration_profile_path ? "accent" : "ghost"}
+                    disabled={lock}
+                    style={{ padding: "2px 6px", fontSize: 11 }}
+                    onClick={onOpenChartWizard}
+                  >
+                    4角色卡标定
+                  </button>
+                </div>
+              </div>
+
+              {!packet.calibration_profile_path && packet.spectral_prior_enabled && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <div className="spread muted" style={{ fontSize: 11 }}>
+                    <span>
+                      理论物理先验（{packet.optical_diagnostics?.camera_label || packet.spectral_prior_camera_id || "未匹配机身"} ×{" "}
+                      {packet.spectral_prior_backlight || "LED-B5"}）
+                    </span>
+                    <span className="mono">{Math.round((packet.spectral_prior_strength ?? 0.35) * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    disabled={lock}
+                    value={packet.spectral_prior_strength ?? 0.35}
+                    onChange={(e) => onUpdateSpectralPrior({ strength: Number(e.target.value) })}
+                  />
+                  <div className="muted" style={{ fontSize: 10.5 }}>
+                    注：理论先验仅反映传感器+灯板光谱特性，不代表某卷胶片的实拍标定精度。
+                  </div>
+                </div>
+              )}
+
+              <div className="spread" style={{ gap: 6, flexWrap: "wrap" }}>
+                <span className="muted" style={{ fontSize: 11 }}>
+                  {packet.calibration_profile_path ? (
+                    <span className="mono">
+                      已载入：
                       {packet.calibration_profile_summary?.metadata?.film_stock ||
                         packet.calibration_profile_path.split("/").pop()}
                       {packet.calibration_profile_summary?.model ? ` · ${packet.calibration_profile_summary.model}` : ""}
                     </span>
-                  </>
+                  ) : (
+                    "或直接加载已有的 .filmdesk_calib.json 标定文件"
+                  )}
+                </span>
+                {packet.calibration_profile_path ? (
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={lock}
+                    style={{ padding: "2px 7px", fontSize: 11 }}
+                    onClick={() => onSelectCalibrationProfile(null)}
+                  >
+                    清除标定
+                  </button>
                 ) : (
-                  "实测标定：未加载（当前为经验风格引擎）"
-                )}
-              </span>
-              {packet.calibration_profile_path ? (
-                <button
-                  type="button"
-                  className="ghost"
-                  disabled={lock}
-                  style={{ padding: "2px 7px", fontSize: 11 }}
-                  onClick={() => onSelectCalibrationProfile(null)}
-                >
-                  清除标定
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="ghost"
-                  disabled={lock}
-                  style={{ padding: "2px 7px", fontSize: 11 }}
-                  onClick={async () => {
-                    try {
-                      const picked = await open({
-                        multiple: false,
-                        directory: false,
-                        filters: [{ name: "FilmDesk Calibration", extensions: ["json"] }],
-                      });
-                      if (typeof picked === "string" && picked) {
-                        onSelectCalibrationProfile(picked);
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={lock}
+                    style={{ padding: "2px 7px", fontSize: 11 }}
+                    onClick={async () => {
+                      try {
+                        const picked = await open({
+                          multiple: false,
+                          directory: false,
+                          filters: [{ name: "FilmDesk Calibration", extensions: ["json"] }],
+                        });
+                        if (typeof picked === "string" && picked) {
+                          onSelectCalibrationProfile(picked);
+                        }
+                      } catch {
+                        const manual = window.prompt("请输入 .filmdesk_calib.json 文件路径：");
+                        if (manual && manual.trim()) onSelectCalibrationProfile(manual.trim());
                       }
-                    } catch {
-                      const manual = window.prompt("请输入 .filmdesk_calib.json 文件路径：");
-                      if (manual && manual.trim()) onSelectCalibrationProfile(manual.trim());
-                    }
-                  }}
-                >
-                  加载 .filmdesk_calib.json
-                </button>
-              )}
+                    }}
+                  >
+                    加载 .filmdesk_calib.json
+                  </button>
+                )}
+              </div>
             </div>
             <label className="row muted" style={{ cursor: "pointer", fontSize: 11.5 }}>
               <input

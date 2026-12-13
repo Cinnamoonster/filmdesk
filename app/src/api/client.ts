@@ -1,5 +1,7 @@
 import type {
   CameraDevice,
+  ChartFitResponse,
+  ColorPriorsInfo,
   ConflictProcess,
   EngineConnection,
   EnginePacket,
@@ -316,6 +318,63 @@ export class FilmDeskClient {
     });
   }
 
+  async fetchColorPriors(): Promise<ColorPriorsInfo> {
+    return this.request("/api/color/priors");
+  }
+
+  async setSpectralPrior(payload: {
+    enabled?: boolean;
+    backlight_id?: string;
+    camera_id?: string | null;
+    strength?: number;
+  }): Promise<Record<string, unknown>> {
+    return this.request("/api/color/spectral-prior", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async setRollCaptureGuard(enabled: boolean): Promise<{ ok: boolean; roll_capture_guard: boolean }> {
+    return this.request("/api/color/roll-guard", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  async renderChartPreview(chartPath: string): Promise<{
+    ok: boolean;
+    preview_path: string;
+    width: number;
+    height: number;
+  }> {
+    return this.request("/api/calibration/chart-preview", {
+      method: "POST",
+      body: JSON.stringify({ chart_path: chartPath }),
+    });
+  }
+
+  async fitColorCheckerChart(payload: {
+    base_path: string;
+    chart_path: string;
+    corners: [number, number][];
+    val_chart_path?: string | null;
+    val_corners?: [number, number][] | null;
+    val_ev?: number;
+    reference_id?: string;
+    model?: "matrix3x3" | "poly2";
+    film_stock?: string;
+    camera_model?: string;
+    scene_illuminant?: string;
+    scan_backlight?: string;
+    output_path?: string | null;
+    activate?: boolean;
+  }): Promise<ChartFitResponse> {
+    return this.request("/api/calibration/fit-chart", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
   async gradeWithDarktablePreset(
     mosaicPath: string | undefined,
     presetId: string,
@@ -408,5 +467,24 @@ export async function pickDirectoryNative(title = "选择 CF 读卡器或 DCIM �
     return typeof picked === "string" ? picked : null;
   }
   const entered = window.prompt(`${title}（例如 /Volumes/EOS_DIGITAL）：`);
+  return entered && entered.trim() ? entered.trim() : null;
+}
+
+export async function pickFileNative(
+  title: string,
+  extensions: string[],
+  filterName = "Files"
+): Promise<string | null> {
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({
+      directory: false,
+      multiple: false,
+      title,
+      filters: [{ name: filterName, extensions }],
+    });
+    return typeof picked === "string" ? picked : null;
+  }
+  const entered = window.prompt(`${title}（完整路径）：`);
   return entered && entered.trim() ? entered.trim() : null;
 }
