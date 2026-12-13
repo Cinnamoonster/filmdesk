@@ -158,7 +158,7 @@ cd engine
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-# 运行 104 项无硬件自动化测试
+# 运行 111 项无硬件自动化测试
 PYTHONPATH=. .venv/bin/pytest -q
 ```
 
@@ -210,10 +210,15 @@ npm run tauri build
 
 ---
 
-## 科学参考与实测标定（References & Calibration）
+## 科学参考、实测标定与诚挚求助（References & Community Calibration）
 
-- **[科学参考、行业标准与开源致谢](docs/REFERENCES.md)**：完整列出支撑本项目物理模型的学术论文（Berns & Shyu 1994/1995、Trumpy & Flueckiger 2015、Luo et al. 2001 / Sharma et al. 2005 CIEDE2000）、SMPTE APD/ADX 标准与开源先驱项目（`agx-emulsion` / `spektrafilm`、`jackw01/scanlight`、`NegPy`、`colour-science`、`Darktable negadoctor` 等），并明确划分当前已实现与待实测的能力边界。
-- **[5D2 + Fuji C400 实测色卡标定指南](docs/CALIBRATION_GUIDE.md)**：说明如何用一卷实拍 ColorChecker Classic 24 色卡 + 空白片基，通过 `main.py calibrate` / `main.py evaluate` 生成可量化 CIEDE2000（$\Delta E_{00}$）误差的 `.filmdesk_calib.json` 标定配置。
+坦诚地说，FilmDesk 目前已经把线性采集、平场、HDR 融合、拼接、全参数锁整卷与 `CIEDE2000` 标定工具链做好了，但**单靠个人手头有限的机身、灯板与胶卷，远不足以建立起覆盖常见卷种的实测色彩标定库**。仓库中内置的 16 款胶卷与 3 款扫描仪预设目前仍是经验风格起点，距离严谨的实测还原还有很长的路要走。
+
+如果你恰好也在用相机翻拍胶片、手头有 ColorChecker 色卡或同底片的冲印店实扫对照，非常诚恳地邀请你加入一起完善这份开源标定数据——哪怕只是一卷胶片的实测数据或一条算法改进建议，都非常宝贵：
+
+- **[参与贡献与实测标定征集（CONTRIBUTING.md）](CONTRIBUTING.md)**：如何提交 `.filmdesk_calib.json` 标定文件、分享翻拍/机扫配对样片或适配新机身；
+- **[实测色卡标定指南（docs/CALIBRATION_GUIDE.md）](docs/CALIBRATION_GUIDE.md)**：完整的 36 张测试卷拍摄清单，以及 `main.py calibrate` / `main.py evaluate` 一键拟合与 $\Delta E_{00}$ 评测方法；
+- **[科学参考、行业标准与开源致谢（docs/REFERENCES.md）](docs/REFERENCES.md)**：列出支撑本项目物理模型的学术论文（Berns & Shyu 1994/1995、Trumpy & Flueckiger 2015、Luo et al. 2001 / Sharma et al. 2005 CIEDE2000）、SMPTE APD/ADX 标准与开源先驱项目（`agx-emulsion` / `spektrafilm`、`jackw01/scanlight`、`NegPy`、`colour-science`、`Darktable negadoctor` 等），并清晰标明当前已实现与待验证的能力边界。
 
 ---
 

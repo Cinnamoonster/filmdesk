@@ -71,3 +71,15 @@ PYTHONPATH=. .venv/bin/python main.py evaluate \
 ### 3.3 使用实测标定配置直接出片
 
 在 Python / `density_engine.grade_with_density_engine(..., calibration_profile="c400_5d2.filmdesk_calib.json")` 中传入该文件，引擎将跳过经验扫描仪矩阵与逐帧自动白平衡猜测，直接按实测标定模型输出 16-bit sRGB TIFF，并将标定文件哈希与 $\Delta E_{00}$ 摘要写入伴随的 `*_recipe.json`。
+
+---
+
+## 4. 欢迎把你的实测标定分享给社区
+
+个人力量有限，很难买齐并实拍市面上所有机身、灯板与胶卷组合。如果你按上述步骤跑出了一份真实胶卷的 `.filmdesk_calib.json` 与 `*_report.md`，非常诚恳地欢迎你提交 PR 或开 Issue 分享出来（只需提交几 KB 的 JSON 与 Markdown 报告，无需上传大体积原片），并顺手附上：
+
+- 胶卷型号、感光度与冲洗工艺（如 Fujifilm C400 / Kodak Portra 400 / Vision3 250D，C-41 或 ECN-2）；
+- 翻拍相机、微距镜头与灯板光源型号（若启用了平场校正或窄带 RGB 光源也请一并注明）；
+- 独立验证色卡的 $\Delta E_{00}$ 摘要结果。
+
+具体提交方式见 [CONTRIBUTING.md](../CONTRIBUTING.md)，每一份实测数据都会在项目中完整署名致谢！
