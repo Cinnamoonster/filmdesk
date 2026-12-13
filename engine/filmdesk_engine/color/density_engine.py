@@ -711,8 +711,10 @@ def grade_with_density_engine(
     auto_crop: bool = False,
     neutralize_highlights: bool = True,
     locked_recipe: dict[str, Any] | None = None,
+    calibration_profile: str | Path | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Strip-streamed 16-bit TIFF or 95% JPEG export using our density-domain engine."""
+    """Strip-streamed 16-bit TIFF or 95% JPEG export using our density-domain engine or measured calibration profile."""
+    from .calibration import apply_calibration_profile, load_calibration_profile
     from .darktable import FILM_STOCK_PRESETS, _read_linear_subsample, _write_preview_from_graded_tiff
 
     if preset_id not in FILM_STOCK_PRESETS:
@@ -727,18 +729,25 @@ def grade_with_density_engine(
     if not src.is_file():
         raise FileNotFoundError(f"找不到拼接文件：{src}")
 
+    calib_data: dict[str, Any] | None = None
+    calib_source = ""
+    if calibration_profile is not None:
+        calib_data = load_calibration_profile(calibration_profile)
+        if isinstance(calibration_profile, (str, Path)):
+            calib_source = str(Path(calibration_profile).expanduser().resolve())
+
     preset = FILM_STOCK_PRESETS[preset_id]
     sub, _, _ = _read_linear_subsample(src, max_width=1600)
     params = analyze_density_params(
         sub,
         scanner_profile=scanner_profile,
         preset_cfg=preset,
-        locked_dmin=locked_dmin,
+        locked_dmin=calib_data["dmin"] if calib_data is not None else locked_dmin,
         exposure_ev=exposure_ev,
         warmth=warmth,
         tint=tint,
         neutralize_highlights=neutralize_highlights,
-        locked_recipe=locked_recipe,
+        locked_recipe=None if calib_data is not None else locked_recipe,
     )
 
     if output_path:
@@ -761,10 +770,16 @@ def grade_with_density_engine(
     left, top, right, bottom = box or (0, 0, full_w, full_h)
     width, height = right - left, bottom - top
     out_arr = np.empty((height, width, 3), dtype=np.uint16 if fmt == "tiff16" else np.uint8)
+    controls = clamp_adjustments(exposure_ev, warmth, tint)
     for y in range(top, bottom, 256):
         y_end = min(y + 256, bottom)
         linear = np.maximum(img[y:y_end, left:right, :3].astype(np.float32) / divisor, 0.0)
-        pos_lin = invert_linear_strip(linear, params)
+        if calib_data is not None:
+            pos_lin = apply_calibration_profile(linear, calib_data)
+            if any(controls.values()):
+                pos_lin = np.clip(_adjust_positive(pos_lin, **controls), 0.0, 1.0)
+        else:
+            pos_lin = invert_linear_strip(linear, params)
 
         sy0 = max(0, int(np.floor(y * sh_sub / full_h)))
         sy1 = min(sh_sub, int(np.ceil(y_end * sh_sub / full_h)) + 1)
@@ -806,13 +821,13 @@ def grade_with_density_engine(
     recipe_path = dst.with_name(f"{dst.stem}_recipe.json")
     recipe_payload = {
         "schema_version": 1,
-        "engine": "density",
+        "engine": "calibrated" if calib_data is not None else "density",
         "source": str(src),
         "output": str(dst),
         "output_format": fmt,
         "scanner_profile": scanner_profile,
         "preset_id": preset_id,
-        "roll_lock_mode": params["roll_lock_mode"],
+        "roll_lock_mode": "calibrated" if calib_data is not None else params["roll_lock_mode"],
         "neutralize_highlights": bool(neutralize_highlights),
         "flip_horizontal": bool(flip_horizontal),
         "auto_crop": bool(auto_crop),
@@ -833,6 +848,19 @@ def grade_with_density_engine(
         "wb_high_bias": [round(float(x), 6) for x in params["wb_high_bias"].tolist()],
         "wb_low_bias": [round(float(x), 6) for x in params["wb_low_bias"].tolist()],
         "is_bw": bool(params["is_bw"]),
+        "calibration_profile": (
+            {
+                "source": calib_source,
+                "model": calib_data["model"],
+                "ridge": calib_data.get("ridge"),
+                "loocv_mean_de00": calib_data.get("loocv_mean_de00"),
+                "train_metrics": calib_data.get("train_metrics"),
+                "validation_metrics": calib_data.get("validation_metrics"),
+                "metadata": calib_data.get("metadata"),
+            }
+            if calib_data is not None
+            else None
+        ),
     }
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", prefix=".recipe-", suffix=".json", dir=dst.parent, delete=False,
@@ -847,7 +875,7 @@ def grade_with_density_engine(
 
     return {
         "ok": True,
-        "engine": "density",
+        "engine": "calibrated" if calib_data is not None else "density",
         "scanner_profile": scanner_profile,
         "scanner_label": params["scanner_label"],
         "preset_id": preset_id,
@@ -858,7 +886,7 @@ def grade_with_density_engine(
         "xmp_path": "",
         "dmin_rgb": [round(float(x), 4) for x in params["dmin"].tolist()],
         "dmin_locked": bool(params["dmin_locked"]),
-        "roll_lock_mode": params["roll_lock_mode"],
+        "roll_lock_mode": "calibrated" if calib_data is not None else params["roll_lock_mode"],
         "neutralize_highlights": bool(neutralize_highlights),
         "flip_horizontal": bool(flip_horizontal),
         "d_max": round(float(params["d_white"]), 4),

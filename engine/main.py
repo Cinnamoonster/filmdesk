@@ -56,6 +56,23 @@ def main() -> int:
     p_dbg.add_argument("--target", choices=["card", "ram"], default="card")
     p_dbg.add_argument("--keep-lv", action="store_true", help="拍照前不关闭 viewfinder")
 
+    p_cal = sub.add_parser("calibrate", help="基于实拍空白片基与 ColorChecker 24 色卡拟合实测标定配置并生成 CIEDE2000 报告")
+    p_cal.add_argument("--base", type=Path, required=True, help="同卷未曝光空白片基线性 TIFF")
+    p_cal.add_argument("--chart", type=Path, required=True, help="ColorChecker 24 色卡线性 TIFF")
+    p_cal.add_argument("--corners", required=True, help="色卡四角点坐标 'x0,y0;x1,y1;x2,y2;x3,y3'（顺时针左上起）")
+    p_cal.add_argument("--val-chart", type=Path, default=None, help="可选：独立验证色卡线性 TIFF")
+    p_cal.add_argument("--val-corners", default="", help="可选：独立验证色卡四角点坐标")
+    p_cal.add_argument("--model", choices=["matrix3x3", "poly2"], default="poly2")
+    p_cal.add_argument("--film", default="", help="胶卷型号标注（如 Fujifilm C400）")
+    p_cal.add_argument("--camera", default="", help="翻拍相机标注（如 Canon EOS 5D Mark II）")
+    p_cal.add_argument("--light", default="", help="灯板光源标注")
+    p_cal.add_argument("--out", type=Path, required=True, help="输出 .filmdesk_calib.json 路径")
+
+    p_eval = sub.add_parser("evaluate", help="在独立 ColorChecker 色卡线性 TIFF 上评测标定配置的 CIEDE2000 色差")
+    p_eval.add_argument("--calib", type=Path, required=True, help="标定文件 .filmdesk_calib.json 路径")
+    p_eval.add_argument("--chart", type=Path, required=True, help="待评测色卡线性 TIFF")
+    p_eval.add_argument("--corners", required=True, help="色卡四角点坐标 'x0,y0;x1,y1;x2,y2;x3,y3'")
+
     args = parser.parse_args()
 
     if args.command == "probe":
@@ -112,6 +129,65 @@ def main() -> int:
             return 1
         finally:
             cam.close()
+
+    if args.command == "calibrate":
+        from filmdesk_engine.color.calibration import (
+            evaluate_calibration_patches,
+            fit_calibration_profile,
+            format_calibration_report_md,
+            parse_corners_str,
+            sample_colorchecker_patches,
+            sample_film_base_roi,
+            save_calibration_profile,
+        )
+
+        base_info = sample_film_base_roi(args.base)
+        train_patches, _ = sample_colorchecker_patches(args.chart, parse_corners_str(args.corners))
+        profile = fit_calibration_profile(
+            train_patches,
+            base_info["dmin"],
+            model=args.model,
+            film_stock=args.film,
+            camera_model=args.camera,
+            light_source=args.light,
+        )
+        train_eval = evaluate_calibration_patches(train_patches, profile)
+        val_eval = None
+        if args.val_chart is not None:
+            val_corners = parse_corners_str(args.val_corners or args.corners)
+            val_patches, _ = sample_colorchecker_patches(args.val_chart, val_corners)
+            val_eval = evaluate_calibration_patches(val_patches, profile)
+            profile["validation_metrics"] = {k: v for k, v in val_eval.items() if k != "per_patch"}
+        out_path = save_calibration_profile(profile, args.out)
+        report_path = out_path.with_name(f"{out_path.stem}_report.md")
+        report_path.write_text(format_calibration_report_md(profile, train_eval, val_eval), encoding="utf-8")
+        summary = {
+            "ok": True,
+            "calibration_file": str(out_path),
+            "report_file": str(report_path),
+            "dmin": profile["dmin"],
+            "model": profile["model"],
+            "ridge": profile["ridge"],
+            "loocv_mean_de00": profile["loocv_mean_de00"],
+            "train_metrics": profile["train_metrics"],
+            "validation_metrics": profile.get("validation_metrics"),
+        }
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "evaluate":
+        from filmdesk_engine.color.calibration import (
+            evaluate_calibration_patches,
+            load_calibration_profile,
+            parse_corners_str,
+            sample_colorchecker_patches,
+        )
+
+        profile = load_calibration_profile(args.calib)
+        patches, _ = sample_colorchecker_patches(args.chart, parse_corners_str(args.corners))
+        result = evaluate_calibration_patches(patches, profile)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
 
     if args.command == "serve":
         import signal

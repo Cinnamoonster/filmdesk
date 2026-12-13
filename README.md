@@ -210,6 +210,13 @@ npm run tauri build
 
 ---
 
+## 科学参考与实测标定（References & Calibration）
+
+- **[科学参考、行业标准与开源致谢](docs/REFERENCES.md)**：完整列出支撑本项目物理模型的学术论文（Berns & Shyu 1994/1995、Trumpy & Flueckiger 2015、Luo et al. 2001 / Sharma et al. 2005 CIEDE2000）、SMPTE APD/ADX 标准与开源先驱项目（`agx-emulsion` / `spektrafilm`、`jackw01/scanlight`、`NegPy`、`colour-science`、`Darktable negadoctor` 等），并明确划分当前已实现与待实测的能力边界。
+- **[5D2 + Fuji C400 实测色卡标定指南](docs/CALIBRATION_GUIDE.md)**：说明如何用一卷实拍 ColorChecker Classic 24 色卡 + 空白片基，通过 `main.py calibrate` / `main.py evaluate` 生成可量化 CIEDE2000（$\Delta E_{00}$）误差的 `.filmdesk_calib.json` 标定配置。
+
+---
+
 ## License
 
 Released under the [MIT License](LICENSE).
