@@ -16,7 +16,7 @@ from typing import Any
 from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__
 from .camera.gphoto import run_readonly_probe
@@ -134,6 +134,7 @@ class RawImportDirPayload(BaseModel):
 
 
 class DarktableActionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     mosaic_path: str | None = None
     style_xmp: str | None = None
     output_path: str | None = None
@@ -141,6 +142,12 @@ class DarktableActionPayload(BaseModel):
     output_format: str = "tiff16"
     scanner_profile: str | None = None
     flip_horizontal: bool | None = None
+    calibration_profile: str | None = None
+
+
+class CalibrationProfilePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str | None = None
 
 
 class ScannerProfilePayload(BaseModel):
@@ -319,6 +326,17 @@ def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
         require_token(x_desk)
         return engine.set_neutralize_highlights(payload.enabled)
 
+    @app.post("/api/color/calibration-profile")
+    def set_calibration_profile(
+        payload: CalibrationProfilePayload,
+        x_desk: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        require_token(x_desk)
+        try:
+            return engine.set_calibration_profile(payload.path)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     def preview_adjust(**options: Any) -> dict[str, Any]:
         try:
             return engine.preview_adjust(**options)
@@ -397,6 +415,7 @@ def create_app(engine: FilmDeskEngine, token: str) -> FastAPI:
                 payload.mosaic_path,
                 payload.scanner_profile,
                 payload.flip_horizontal,
+                payload.calibration_profile,
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

@@ -60,18 +60,24 @@ def main() -> int:
     p_cal.add_argument("--base", type=Path, required=True, help="同卷未曝光空白片基线性 TIFF")
     p_cal.add_argument("--chart", type=Path, required=True, help="ColorChecker 24 色卡线性 TIFF")
     p_cal.add_argument("--corners", required=True, help="色卡四角点坐标 'x0,y0;x1,y1;x2,y2;x3,y3'（顺时针左上起）")
-    p_cal.add_argument("--val-chart", type=Path, default=None, help="可选：独立验证色卡线性 TIFF")
+    p_cal.add_argument("--val-chart", type=Path, default=None, help="可选：独立验证色卡线性 TIFF（不可与 --chart 相同）")
     p_cal.add_argument("--val-corners", default="", help="可选：独立验证色卡四角点坐标")
+    p_cal.add_argument("--val-ev", type=float, default=0.0, help="独立验证色卡相对训练色卡的胶片曝光差（如 +1.0 / -1.0 EV）")
+    p_cal.add_argument("--ref", type=Path, default=None, help="可选：版本化色卡参考文件（JSON 或 CGATS Lab 文本）")
     p_cal.add_argument("--model", choices=["matrix3x3", "poly2"], default="poly2")
     p_cal.add_argument("--film", default="", help="胶卷型号标注（如 Fujifilm C400）")
     p_cal.add_argument("--camera", default="", help="翻拍相机标注（如 Canon EOS 5D Mark II）")
-    p_cal.add_argument("--light", default="", help="灯板光源标注")
+    p_cal.add_argument("--scene-light", default="", help="胶片拍摄色卡时的现场照明光源（如 D55 日光 / 5000K）")
+    p_cal.add_argument("--scan-light", default="", help="数码翻拍透射灯板光源（如 CRI95 白光 LED）")
+    p_cal.add_argument("--light", default="", help="--scan-light 的兼容别名")
     p_cal.add_argument("--out", type=Path, required=True, help="输出 .filmdesk_calib.json 路径")
 
     p_eval = sub.add_parser("evaluate", help="在独立 ColorChecker 色卡线性 TIFF 上评测标定配置的 CIEDE2000 色差")
     p_eval.add_argument("--calib", type=Path, required=True, help="标定文件 .filmdesk_calib.json 路径")
     p_eval.add_argument("--chart", type=Path, required=True, help="待评测色卡线性 TIFF")
     p_eval.add_argument("--corners", required=True, help="色卡四角点坐标 'x0,y0;x1,y1;x2,y2;x3,y3'")
+    p_eval.add_argument("--ev", type=float, default=0.0, help="待评测色卡相对标定基准的已知胶片曝光差（EV）")
+    p_eval.add_argument("--ref", type=Path, default=None, help="可选：版本化色卡参考文件（JSON 或 CGATS Lab 文本）")
 
     args = parser.parse_args()
 
@@ -133,14 +139,25 @@ def main() -> int:
     if args.command == "calibrate":
         from filmdesk_engine.color.calibration import (
             evaluate_calibration_patches,
+            file_sha256,
             fit_calibration_profile,
             format_calibration_report_md,
             parse_corners_str,
+            profile_sha256,
             sample_colorchecker_patches,
             sample_film_base_roi,
             save_calibration_profile,
         )
+        from filmdesk_engine.color.colorimetry import load_colorchecker_reference
 
+        chart_hash = file_sha256(args.chart)
+        val_hash = None
+        if args.val_chart is not None:
+            val_hash = file_sha256(args.val_chart)
+            if val_hash == chart_hash:
+                raise SystemExit("错误：--val-chart 与 --chart 文件内容完全相同（SHA-256 一致），不能用同一帧兼作训练与独立验证。")
+
+        ref = load_colorchecker_reference(args.ref)
         base_info = sample_film_base_roi(args.base)
         train_patches, _ = sample_colorchecker_patches(args.chart, parse_corners_str(args.corners))
         profile = fit_calibration_profile(
@@ -149,14 +166,27 @@ def main() -> int:
             model=args.model,
             film_stock=args.film,
             camera_model=args.camera,
-            light_source=args.light,
+            scene_illuminant=args.scene_light,
+            scan_backlight=args.scan_light or args.light,
+            reference=ref,
         )
-        train_eval = evaluate_calibration_patches(train_patches, profile)
+        profile["inputs"] = {
+            "base_sha256": file_sha256(args.base),
+            "train_chart_sha256": chart_hash,
+            "val_chart_sha256": val_hash,
+        }
+        train_eval = evaluate_calibration_patches(train_patches, profile, reference=ref)
         val_eval = None
         if args.val_chart is not None:
             val_corners = parse_corners_str(args.val_corners or args.corners)
             val_patches, _ = sample_colorchecker_patches(args.val_chart, val_corners)
-            val_eval = evaluate_calibration_patches(val_patches, profile)
+            val_eval = evaluate_calibration_patches(
+                val_patches,
+                profile,
+                exposure_ev_offset=args.val_ev,
+                exposure_source="recorded",
+                reference=ref,
+            )
             profile["validation_metrics"] = {k: v for k, v in val_eval.items() if k != "per_patch"}
         out_path = save_calibration_profile(profile, args.out)
         report_path = out_path.with_name(f"{out_path.stem}_report.md")
@@ -164,6 +194,7 @@ def main() -> int:
         summary = {
             "ok": True,
             "calibration_file": str(out_path),
+            "profile_sha256": profile_sha256(profile),
             "report_file": str(report_path),
             "dmin": profile["dmin"],
             "model": profile["model"],
@@ -182,10 +213,18 @@ def main() -> int:
             parse_corners_str,
             sample_colorchecker_patches,
         )
+        from filmdesk_engine.color.colorimetry import load_colorchecker_reference
 
         profile = load_calibration_profile(args.calib)
+        ref = load_colorchecker_reference(args.ref)
         patches, _ = sample_colorchecker_patches(args.chart, parse_corners_str(args.corners))
-        result = evaluate_calibration_patches(patches, profile)
+        result = evaluate_calibration_patches(
+            patches,
+            profile,
+            exposure_ev_offset=args.ev,
+            exposure_source="recorded",
+            reference=ref,
+        )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
 

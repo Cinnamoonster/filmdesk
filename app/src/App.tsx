@@ -581,13 +581,27 @@ export default function App() {
                   setErrorBanner(err instanceof Error ? err.message : String(err));
                 }
               }}
+              onSelectCalibrationProfile={async (path) => {
+                setErrorBanner("");
+                try {
+                  const res = await clientRef.current?.setCalibrationProfile(path);
+                  if (res?.ok) {
+                    setPreviewRev((n) => n + 1);
+                    setToast({
+                      text: path ? "已加载实测标定配置，预览与 SDR 导出已切换为 calibrated 引擎。" : "已清除实测标定配置。",
+                    });
+                  }
+                } catch (err) {
+                  setErrorBanner(err instanceof Error ? err.message : String(err));
+                }
+              }}
               onSelectPreset={(presetId) => runCmd({ cmd: "set_darktable_preset", preset_id: presetId })}
               onToggleAutoGrade={(enabled) => runCmd({ cmd: "set_auto_grade_darktable", enabled })}
               onGradePreset={async (presetId, format) => {
                 setErrorBanner("");
                 try {
                   const res = await clientRef.current?.gradeWithDarktablePreset(
-                    packet?.last_hdr_mosaic || packet?.last_mosaic,
+                    packet?.active_mosaic || packet?.last_hdr_mosaic || packet?.last_mosaic,
                     presetId,
                     format
                   );

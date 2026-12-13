@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   ArrowLeft,
   ExternalLink,
@@ -33,6 +34,7 @@ interface StitchPanelProps {
   onLockRollDmin: (mode?: "dmin" | "full") => void;
   onClearRollDmin: () => void;
   onToggleNeutralizeHighlights: (enabled: boolean) => void;
+  onSelectCalibrationProfile: (path: string | null) => void;
   onSelectPreset: (presetId: string) => void;
   onToggleAutoGrade: (enabled: boolean) => void;
   onGradePreset: (presetId: string, format: "tiff16" | "jpeg") => void;
@@ -96,6 +98,7 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
   onLockRollDmin,
   onClearRollDmin,
   onToggleNeutralizeHighlights,
+  onSelectCalibrationProfile,
   onSelectPreset,
   onToggleAutoGrade,
   onGradePreset,
@@ -464,11 +467,62 @@ export const StitchPanel: React.FC<StitchPanelProps> = ({
               <input
                 type="checkbox"
                 checked={packet.neutralize_highlights ?? true}
-                disabled={lock || packet.roll_lock_mode === "full"}
+                disabled={lock || packet.roll_lock_mode === "full" || Boolean(packet.calibration_profile_path)}
                 onChange={(e) => onToggleNeutralizeHighlights(e.target.checked)}
               />
-              自动中和高光色偏（拍日落、暖光室内或蓝调雪地可取消勾选保留环境色）
+              自动中和高光色偏（取消勾选固定斜率为 1；配合实测片基可更好保留环境色）
             </label>
+            <div className="spread" style={{ gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
+              <span className="muted" style={{ fontSize: 11.5 }}>
+                {packet.calibration_profile_path ? (
+                  <>
+                    <strong style={{ color: "var(--accent)" }}>实测标定 (calibrated)</strong>
+                    <span className="mono" style={{ marginLeft: 5, fontSize: 11 }}>
+                      {packet.calibration_profile_summary?.metadata?.film_stock ||
+                        packet.calibration_profile_path.split("/").pop()}
+                      {packet.calibration_profile_summary?.model ? ` · ${packet.calibration_profile_summary.model}` : ""}
+                    </span>
+                  </>
+                ) : (
+                  "实测标定：未加载（当前为经验风格引擎）"
+                )}
+              </span>
+              {packet.calibration_profile_path ? (
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={lock}
+                  style={{ padding: "2px 7px", fontSize: 11 }}
+                  onClick={() => onSelectCalibrationProfile(null)}
+                >
+                  清除标定
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={lock}
+                  style={{ padding: "2px 7px", fontSize: 11 }}
+                  onClick={async () => {
+                    try {
+                      const picked = await open({
+                        multiple: false,
+                        directory: false,
+                        filters: [{ name: "FilmDesk Calibration", extensions: ["json"] }],
+                      });
+                      if (typeof picked === "string" && picked) {
+                        onSelectCalibrationProfile(picked);
+                      }
+                    } catch {
+                      const manual = window.prompt("请输入 .filmdesk_calib.json 文件路径：");
+                      if (manual && manual.trim()) onSelectCalibrationProfile(manual.trim());
+                    }
+                  }}
+                >
+                  加载 .filmdesk_calib.json
+                </button>
+              )}
+            </div>
             <label className="row muted" style={{ cursor: "pointer", fontSize: 11.5 }}>
               <input
                 type="checkbox"

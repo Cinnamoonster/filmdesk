@@ -213,6 +213,7 @@ export interface EnginePacket {
   bracket_step_ev?: number;
   last_mosaic?: string;
   last_hdr_mosaic?: string;
+  active_mosaic?: string;
   last_xdr_png?: string;
   last_xdr_avif?: string;
   last_preview?: string;
@@ -233,6 +234,15 @@ export interface EnginePacket {
   locked_roll_recipe?: Record<string, unknown> | null;
   roll_lock_warning?: string;
   neutralize_highlights?: boolean;
+  calibration_profile_path?: string;
+  calibration_profile_sha256?: string;
+  calibration_profile_summary?: {
+    source?: string;
+    profile_sha256?: string;
+    model?: string;
+    loocv_mean_de00?: number | null;
+    metadata?: { film_stock?: string; camera_model?: string };
+  } | null;
   auto_grade_darktable?: boolean;
   auto_open_darktable?: boolean;
   defer_raw?: boolean;

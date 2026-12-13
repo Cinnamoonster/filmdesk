@@ -304,6 +304,18 @@ export class FilmDeskClient {
     });
   }
 
+  async setCalibrationProfile(path: string | null): Promise<{
+    ok: boolean;
+    calibration_profile_path: string;
+    calibration_profile_sha256: string;
+    calibration_profile_summary: Record<string, unknown> | null;
+  }> {
+    return this.request("/api/color/calibration-profile", {
+      method: "POST",
+      body: JSON.stringify({ path: path || null }),
+    });
+  }
+
   async gradeWithDarktablePreset(
     mosaicPath: string | undefined,
     presetId: string,

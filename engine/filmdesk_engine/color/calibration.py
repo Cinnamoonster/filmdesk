@@ -14,6 +14,7 @@ References:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -30,13 +31,30 @@ from .colorimetry import (
     NEUTRAL_PATCH_INDICES,
     SKIN_PATCH_INDICES,
     ciede2000,
-    colorchecker_reference_lab,
-    colorchecker_reference_linear,
+    load_colorchecker_reference,
     srgb_linear_to_lab,
 )
 
-CALIB_SCHEMA_VERSION = 1
+CALIB_SCHEMA_VERSION = 2
 _RIDGE_GRID = (1e-5, 1e-4, 1e-3, 5e-3, 1e-2, 5e-2, 1e-1, 5e-1, 1.0)
+
+
+def file_sha256(path: str | Path) -> str:
+    """Compute SHA-256 hex digest of a file using chunked streaming."""
+    h = hashlib.sha256()
+    with Path(path).expanduser().resolve().open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def profile_sha256(profile: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 hex digest of a calibration profile payload."""
+    canonical = json.dumps(profile, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def _read_linear_float32(path: str | Path) -> np.ndarray:
@@ -105,6 +123,37 @@ def sample_film_base_roi(
     }
 
 
+def _validate_chart_corners(pts: np.ndarray, img_w: int, img_h: int) -> None:
+    """Reject degenerate, out-of-bounds, non-convex, or counter-clockwise chart quadrilaterals."""
+    if pts.shape != (4, 2) or not np.isfinite(pts).all():
+        raise ValueError("corners 必须是 4×2 有限浮点坐标 [TL, TR, BR, BL]。")
+    if np.any(pts[:, 0] < -1.0) or np.any(pts[:, 0] > img_w + 1.0) or np.any(pts[:, 1] < -1.0) or np.any(pts[:, 1] > img_h + 1.0):
+        raise ValueError(f"色卡角点超出图像边界（图像尺寸 {img_w}×{img_h}）。")
+
+    edges = np.roll(pts, -1, axis=0) - pts
+    edge_lens = np.hypot(edges[:, 0], edges[:, 1])
+    if float(edge_lens.min()) < 24.0:
+        raise ValueError("色卡角点过近或重合（最短边长需 ≥ 24 px），无法可靠采样 24 个色块。")
+
+    # Cross products of consecutive edges in image coordinates (y downwards):
+    # strictly clockwise convex quad has all cross > 0.
+    crosses = []
+    for i in range(4):
+        e1 = edges[i]
+        e2 = edges[(i + 1) % 4]
+        crosses.append(float(e1[0] * e2[1] - e1[1] * e2[0]))
+    if not (all(c > 0.0 for c in crosses) or all(c < 0.0 for c in crosses)):
+        raise ValueError("色卡四个角点未构成严格凸四边形，请按顺时针顺序标注（左上、右上、右下、左下）。")
+    if all(c < 0.0 for c in crosses):
+        raise ValueError("色卡四个角点顺序为逆时针，请按顺时针顺序标注（左上、右上、右下、左下）。")
+
+    # Shoelace area check
+    x, y = pts[:, 0], pts[:, 1]
+    area = 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+    if area < 0.005 * float(img_w * img_h):
+        raise ValueError("色卡标定区域面积过小（低于画面 0.5%），请核对角点坐标。")
+
+
 def sample_colorchecker_patches(
     tif_path: str | Path,
     corners: list[tuple[float, float]] | np.ndarray,
@@ -113,6 +162,8 @@ def sample_colorchecker_patches(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Sample 24 ColorChecker Classic patches (4 rows x 6 cols) via 4-corner perspective rectification.
 
+    Validates convex clockwise quadrilateral geometry, bounds, and minimum area before warping.
+
     Returns:
         patches_rgb: (24, 3) float64 median linear RGB per patch
         patches_std: (24, 3) float64 per-channel std within each patch
@@ -120,10 +171,11 @@ def sample_colorchecker_patches(
     if not (0.05 <= inner_margin <= 0.42):
         raise ValueError("inner_margin 必须在 [0.05, 0.42] 范围内。")
     pts = np.asarray(corners, dtype=np.float32)
-    if pts.shape != (4, 2) or not np.isfinite(pts).all():
-        raise ValueError("corners 必须是 4×2 有限浮点坐标 [TL, TR, BR, BL]。")
 
     img = _read_linear_float32(tif_path)
+    h, w = img.shape[:2]
+    _validate_chart_corners(pts, w, h)
+
     cell = 100
     out_w, out_h = 6 * cell, 4 * cell
     dst_pts = np.array(
@@ -145,6 +197,8 @@ def sample_colorchecker_patches(
             medians[idx] = np.median(patch, axis=0)
             stds[idx] = np.std(patch, axis=0)
             idx += 1
+    if float(np.max(medians) - np.min(medians)) < 1e-4:
+        raise ValueError("采样到的 24 个色块几乎无亮度差异，请检查色卡角点或输入图像。")
     return medians, stds
 
 
@@ -179,10 +233,21 @@ def _fit_ridge(X: np.ndarray, Y: np.ndarray, ridge: float) -> np.ndarray:
     return np.linalg.solve(X.T @ X + reg, X.T @ Y)
 
 
-def _predict_linear_from_weights(dens: np.ndarray, weights: np.ndarray, model: str) -> np.ndarray:
+def _predict_linear_unclipped(dens: np.ndarray, weights: np.ndarray, model: str) -> np.ndarray:
+    """Predict unbounded float64 linear sRGB exposure before [0, 1] display clipping."""
     phi = _design_matrix(dens, model)
-    log_lin = phi @ weights
-    return np.clip(np.power(10.0, np.clip(log_lin, -5.0, 1.0)), 0.0, 1.0)
+    log_lin = np.clip(phi @ weights, -5.0, 2.0)
+    return np.power(10.0, log_lin)
+
+
+def _predict_linear_from_weights(dens: np.ndarray, weights: np.ndarray, model: str) -> np.ndarray:
+    return np.clip(_predict_linear_unclipped(dens, weights, model), 0.0, 1.0)
+
+
+def _resolve_reference(reference: dict[str, Any] | str | Path | None) -> dict[str, Any]:
+    if isinstance(reference, dict) and "ref_linear" in reference and "ref_lab_d65" in reference:
+        return reference
+    return load_colorchecker_reference(reference if not isinstance(reference, dict) else None)
 
 
 def fit_calibration_profile(
@@ -194,7 +259,10 @@ def fit_calibration_profile(
     film_stock: str = "",
     camera_model: str = "",
     light_source: str = "",
+    scene_illuminant: str = "",
+    scan_backlight: str = "",
     notes: str = "",
+    reference: dict[str, Any] | str | Path | None = None,
 ) -> dict[str, Any]:
     """Fit a regularized density-to-linear-sRGB calibration profile from 24 ColorChecker patches."""
     if model not in ("matrix3x3", "poly2"):
@@ -206,8 +274,9 @@ def fit_calibration_profile(
     if dmin.shape != (3,) or np.any(dmin <= 1e-5):
         raise ValueError("dmin_rgb 必须为 3 个正数。")
 
-    ref_lin = colorchecker_reference_linear()
-    ref_lab = colorchecker_reference_lab()
+    ref = _resolve_reference(reference)
+    ref_lin = ref["ref_linear"]
+    ref_lab = ref["ref_lab_d65"]
     Y = np.log10(np.clip(ref_lin, 1e-4, 1.0))
     dens = _density_from_linear(obs, dmin)
     X = _design_matrix(dens, model)
@@ -231,6 +300,7 @@ def fit_calibration_profile(
                 best_ridge = cand
 
     W = _fit_ridge(X, Y, best_ridge)
+    backlight = scan_backlight or light_source
     profile: dict[str, Any] = {
         "schema_version": CALIB_SCHEMA_VERSION,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -239,14 +309,23 @@ def fit_calibration_profile(
         "loocv_mean_de00": round(best_loocv, 4) if np.isfinite(best_loocv) else None,
         "dmin": [round(float(x), 6) for x in dmin.tolist()],
         "weights": [[round(float(v), 8) for v in row] for row in W.tolist()],
+        "train_patches_rgb": [[round(float(v), 6) for v in row] for row in obs.tolist()],
+        "reference": {
+            "reference_id": ref["reference_id"],
+            "reference_sha256": ref["reference_sha256"],
+            "illuminant": ref["illuminant"],
+            "adaptation_method": ref["adaptation_method"],
+        },
         "metadata": {
             "film_stock": film_stock,
             "camera_model": camera_model,
-            "light_source": light_source,
+            "scene_illuminant": scene_illuminant,
+            "scan_backlight": backlight,
+            "light_source": backlight,
             "notes": notes,
         },
     }
-    train_eval = evaluate_calibration_patches(obs, profile)
+    train_eval = evaluate_calibration_patches(obs, profile, reference=ref)
     profile["train_metrics"] = {
         k: v for k, v in train_eval.items() if k != "per_patch"
     }
@@ -275,34 +354,7 @@ def apply_calibration_profile(
     return np.clip(np.power(10.0, log_lin), 0.0, 1.0).astype(np.float32, copy=False)
 
 
-def evaluate_calibration_patches(
-    patches_rgb: np.ndarray,
-    profile: dict[str, Any],
-) -> dict[str, Any]:
-    """Evaluate a calibration profile on 24 measured ColorChecker patches using CIEDE2000."""
-    obs = np.asarray(patches_rgb, dtype=np.float64)
-    if obs.shape != (24, 3):
-        raise ValueError(f"需要 24×3 色块读数，实际为 {obs.shape}。")
-    dmin = np.asarray(profile["dmin"], dtype=np.float64)
-    weights = np.asarray(profile["weights"], dtype=np.float64)
-    model = str(profile["model"])
-
-    dens = _density_from_linear(obs, dmin)
-    pred_lin = _predict_linear_from_weights(dens, weights, model)
-    pred_lab = srgb_linear_to_lab(pred_lin)
-    ref_lab = colorchecker_reference_lab()
-    de00 = ciede2000(pred_lab, ref_lab)
-
-    per_patch = []
-    for i, name in enumerate(COLORCHECKER_PATCH_NAMES):
-        per_patch.append({
-            "index": i + 1,
-            "name": name,
-            "de00": round(float(de00[i]), 4),
-            "pred_lab": [round(float(v), 2) for v in pred_lab[i].tolist()],
-            "ref_lab": [round(float(v), 2) for v in ref_lab[i].tolist()],
-        })
-
+def _summarize_de00(de00: np.ndarray) -> dict[str, float]:
     return {
         "mean_de00": round(float(np.mean(de00)), 4),
         "median_de00": round(float(np.median(de00)), 4),
@@ -310,6 +362,66 @@ def evaluate_calibration_patches(
         "max_de00": round(float(np.max(de00)), 4),
         "neutral_mean_de00": round(float(np.mean(de00[list(NEUTRAL_PATCH_INDICES)])), 4),
         "skin_mean_de00": round(float(np.mean(de00[list(SKIN_PATCH_INDICES)])), 4),
+    }
+
+
+def evaluate_calibration_patches(
+    patches_rgb: np.ndarray,
+    profile: dict[str, Any],
+    *,
+    exposure_ev_offset: float = 0.0,
+    exposure_source: str = "recorded",
+    reference: dict[str, Any] | str | Path | None = None,
+) -> dict[str, Any]:
+    """Evaluate a calibration profile on 24 measured ColorChecker patches using CIEDE2000.
+
+    Reports both fixed-output raw metrics and pre-clip EV-normalized metrics (dividing unbounded
+    predicted linear exposure by 2^exposure_ev_offset BEFORE [0, 1] display clipping) plus
+    out-of-gamut patch count.
+    """
+    obs = np.asarray(patches_rgb, dtype=np.float64)
+    if obs.shape != (24, 3):
+        raise ValueError(f"需要 24×3 色块读数，实际为 {obs.shape}。")
+    dmin = np.asarray(profile["dmin"], dtype=np.float64)
+    weights = np.asarray(profile["weights"], dtype=np.float64)
+    model = str(profile["model"])
+
+    ref = _resolve_reference(reference)
+    ref_lab = ref["ref_lab_d65"]
+
+    dens = _density_from_linear(obs, dmin)
+    pred_unclipped = _predict_linear_unclipped(dens, weights, model)
+    out_of_gamut_patches = int(np.sum(np.any((pred_unclipped < 0.0) | (pred_unclipped > 1.0), axis=1)))
+
+    pred_lin = np.clip(pred_unclipped, 0.0, 1.0)
+    pred_lab = srgb_linear_to_lab(pred_lin)
+    de00_raw = ciede2000(pred_lab, ref_lab)
+
+    ev_scale = float(2.0 ** float(exposure_ev_offset))
+    pred_norm_lin = np.clip(pred_unclipped / ev_scale, 0.0, 1.0)
+    pred_norm_lab = srgb_linear_to_lab(pred_norm_lin)
+    de00_norm = ciede2000(pred_norm_lab, ref_lab)
+
+    per_patch = []
+    for i, name in enumerate(COLORCHECKER_PATCH_NAMES):
+        per_patch.append({
+            "index": i + 1,
+            "name": name,
+            "de00": round(float(de00_raw[i]), 4),
+            "ev_normalized_de00": round(float(de00_norm[i]), 4),
+            "out_of_gamut": bool(np.any((pred_unclipped[i] < 0.0) | (pred_unclipped[i] > 1.0))),
+            "pred_lab": [round(float(v), 2) for v in pred_lab[i].tolist()],
+            "ref_lab": [round(float(v), 2) for v in ref_lab[i].tolist()],
+        })
+
+    return {
+        **_summarize_de00(de00_raw),
+        "out_of_gamut_patches": out_of_gamut_patches,
+        "exposure_ev_offset": float(exposure_ev_offset),
+        "exposure_source": str(exposure_source),
+        "ev_normalized": _summarize_de00(de00_norm),
+        "reference_id": ref["reference_id"],
+        "reference_sha256": ref["reference_sha256"],
         "per_patch": per_patch,
     }
 
@@ -360,35 +472,48 @@ def format_calibration_report_md(
     val_eval: dict[str, Any] | None = None,
 ) -> str:
     meta = profile.get("metadata") or {}
+    ref_meta = profile.get("reference") or {}
+    scene_light = meta.get("scene_illuminant") or "unspecified"
+    scan_light = meta.get("scan_backlight") or meta.get("light_source") or "unspecified"
     lines = [
         "# FilmDesk Calibration & CIEDE2000 Evaluation Report",
         "",
         f"- **Model**: `{profile['model']}` (ridge $\\lambda = {profile['ridge']}$, LOOCV mean $\\Delta E_{{00}} = {profile.get('loocv_mean_de00')}$)",
+        f"- **Profile SHA-256**: `{profile_sha256(profile)[:16]}...`",
         f"- **Measured Film Base ($B_c$)**: `{profile['dmin']}`",
         f"- **Film Stock**: {meta.get('film_stock') or 'unspecified'}",
-        f"- **Camera / Light**: {meta.get('camera_model') or 'unspecified'} / {meta.get('light_source') or 'unspecified'}",
+        f"- **Camera**: {meta.get('camera_model') or 'unspecified'}",
+        f"- **Scene Illuminant (Chart Capture)**: {scene_light}",
+        f"- **Scan Backlight (Digitization)**: {scan_light}",
+        f"- **Reference Table**: `{ref_meta.get('reference_id', 'builtin_srgb_nominal_d65')}` (`{str(ref_meta.get('reference_sha256', ''))[:12]}`, adapt=`{ref_meta.get('adaptation_method', 'none')}`)",
         "",
         "## Summary Metrics (CIEDE2000 $\\Delta E_{00}$)",
         "",
-        "| Split | Mean | Median | P95 | Max | Neutral 6 | Skin 2 |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
-        f"| Train | {train_eval['mean_de00']:.3f} | {train_eval['median_de00']:.3f} | {train_eval['p95_de00']:.3f} | {train_eval['max_de00']:.3f} | {train_eval['neutral_mean_de00']:.3f} | {train_eval['skin_mean_de00']:.3f} |",
+        "| Split | Mean | Median | P95 | Max | Neutral 6 | Skin 2 | OOG Patches |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"| Train (fixed) | {train_eval['mean_de00']:.3f} | {train_eval['median_de00']:.3f} | {train_eval['p95_de00']:.3f} | {train_eval['max_de00']:.3f} | {train_eval['neutral_mean_de00']:.3f} | {train_eval['skin_mean_de00']:.3f} | {train_eval.get('out_of_gamut_patches', 0)} |",
     ]
     if val_eval is not None:
         lines.append(
-            f"| Validation | {val_eval['mean_de00']:.3f} | {val_eval['median_de00']:.3f} | {val_eval['p95_de00']:.3f} | {val_eval['max_de00']:.3f} | {val_eval['neutral_mean_de00']:.3f} | {val_eval['skin_mean_de00']:.3f} |"
+            f"| Validation (fixed) | {val_eval['mean_de00']:.3f} | {val_eval['median_de00']:.3f} | {val_eval['p95_de00']:.3f} | {val_eval['max_de00']:.3f} | {val_eval['neutral_mean_de00']:.3f} | {val_eval['skin_mean_de00']:.3f} | {val_eval.get('out_of_gamut_patches', 0)} |"
         )
+        ev_off = float(val_eval.get("exposure_ev_offset", 0.0))
+        ev_norm = val_eval.get("ev_normalized")
+        if ev_norm is not None and abs(ev_off) > 1e-6:
+            lines.append(
+                f"| Validation (pre-clip {ev_off:+.2f} EV norm) | {ev_norm['mean_de00']:.3f} | {ev_norm['median_de00']:.3f} | {ev_norm['p95_de00']:.3f} | {ev_norm['max_de00']:.3f} | {ev_norm['neutral_mean_de00']:.3f} | {ev_norm['skin_mean_de00']:.3f} | — |"
+            )
     target_eval = val_eval if val_eval is not None else train_eval
     split_title = "Validation" if val_eval is not None else "Train"
     lines.extend([
         "",
         f"## Per-Patch Breakdown ({split_title})",
         "",
-        "| # | Patch | $\\Delta E_{00}$ | Pred Lab | Ref Lab |",
-        "| :---: | :--- | ---: | :--- | :--- |",
+        "| # | Patch | $\\Delta E_{00}$ (fixed) | $\\Delta E_{00}$ (EV-norm) | Pred Lab | Ref Lab |",
+        "| :---: | :--- | ---: | ---: | :--- | :--- |",
     ])
     for row in target_eval["per_patch"]:
         lines.append(
-            f"| {row['index']} | {row['name']} | {row['de00']:.3f} | `{row['pred_lab']}` | `{row['ref_lab']}` |"
+            f"| {row['index']} | {row['name']} | {row['de00']:.3f} | {row.get('ev_normalized_de00', row['de00']):.3f} | `{row['pred_lab']}` | `{row['ref_lab']}` |"
         )
     return "\n".join(lines) + "\n"

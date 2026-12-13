@@ -584,6 +584,16 @@ def extract_roll_recipe(
     if int(core_valid.sum()) < 64:
         core_sample = sub
         core_valid = valid
+
+    # Guard against locking full tone/white-point parameters on a pure blank film-base frame.
+    core_d = np.maximum(0.0, -np.log10(np.clip(core_sample[core_valid] / params["dmin"][None, :], 1e-5, 2.0)))
+    core_luma_d = core_d @ np.array([0.25, 0.55, 0.20], dtype=np.float32)
+    d_span = float(np.percentile(core_luma_d, 98.0) - np.percentile(core_luma_d, 2.0))
+    if d_span < 0.12:
+        raise ValueError(
+            "该画格缺少有效明暗层次（密度跨度过小，疑似未曝光空白片基），仅可用于「仅锁片基」；"
+            "请换用有正常影像层次的代表格执行「全参数锁整卷」。"
+        )
     sample_lin_pos = invert_linear_strip(core_sample, params, unbounded_hdr=True)
     sample_2020 = np.maximum(sample_lin_pos @ _SRGB_TO_2020.T, 0.0)
     core_luma = (sample_2020 @ _LUMA_2020)[core_valid]
@@ -611,8 +621,10 @@ def _preview_base(
     locked_dmin: tuple | None,
     neutralize_highlights: bool = True,
     locked_recipe_key: tuple | None = None,
+    calib_cache_key: tuple | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[float]]:
     """Reuse only the last neutral inversion. Source mtime invalidates a re-stitched mosaic."""
+    from .calibration import apply_calibration_profile
     from .darktable import FILM_STOCK_PRESETS, _read_linear_subsample
 
     if preset_id not in FILM_STOCK_PRESETS:
@@ -621,8 +633,15 @@ def _preview_base(
     h, w = sub.shape[:2]
     # Keep every pixel for the rendered image. Percentiles need far fewer samples.
     step = 2 if max(h, w) > 1000 else 1
+    calib_dict = None
+    if calib_cache_key is not None:
+        calib_dict = {
+            "model": calib_cache_key[0],
+            "dmin": list(calib_cache_key[1]),
+            "weights": [list(r) for r in calib_cache_key[2]],
+        }
     locked_recipe_dict = None
-    if locked_recipe_key is not None:
+    if calib_dict is None and locked_recipe_key is not None:
         locked_recipe_dict = {
             "dmin": list(locked_recipe_key[0]),
             "d_floor": list(locked_recipe_key[1]),
@@ -633,12 +652,14 @@ def _preview_base(
         sub[::step, ::step],
         scanner_profile=scanner_profile,
         preset_cfg=FILM_STOCK_PRESETS[preset_id],
-        locked_dmin=locked_dmin,
+        locked_dmin=calib_dict["dmin"] if calib_dict is not None else locked_dmin,
         neutralize_highlights=neutralize_highlights,
         locked_recipe=locked_recipe_dict,
     )
     mask = cv.resize(params["mask_sub"], (w, h), interpolation=cv.INTER_LINEAR)
-    if h * w < 500_000:
+    if calib_dict is not None:
+        base = apply_calibration_profile(sub, calib_dict)
+    elif h * w < 500_000:
         base = invert_linear_strip(sub, params)
     else:
         base = np.empty_like(sub)
@@ -667,10 +688,21 @@ def render_fast_adjusted_preview(
     auto_crop: bool = False,
     neutralize_highlights: bool = True,
     locked_recipe: dict[str, Any] | None = None,
+    calibration_profile: str | Path | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Render a live positive JPEG without touching full-resolution deliverables."""
+    from .calibration import load_calibration_profile
+
     src = Path(mosaic_tif).expanduser().resolve()
     controls = clamp_adjustments(exposure_ev, warmth, tint)
+    calib_key = None
+    if calibration_profile is not None:
+        cdata = load_calibration_profile(calibration_profile)
+        calib_key = (
+            str(cdata["model"]),
+            tuple(float(x) for x in cdata["dmin"]),
+            tuple(tuple(float(v) for v in row) for row in cdata["weights"]),
+        )
     base, mask, dmin = _preview_base(
         src,
         src.stat().st_mtime_ns,
@@ -679,6 +711,7 @@ def render_fast_adjusted_preview(
         tuple(locked_dmin) if locked_dmin else None,
         bool(neutralize_highlights),
         _recipe_cache_key(locked_recipe),
+        calib_key,
     )
     h, w = mask.shape
     box = compute_auto_crop_box(mask, w, h) if auto_crop else None
@@ -693,7 +726,14 @@ def render_fast_adjusted_preview(
         if not cv.imwrite(str(tmp), np.rint(srgb[..., ::-1] * 255).astype(np.uint8), [cv.IMWRITE_JPEG_QUALITY, 92]):
             raise OSError("写入微调预览失败。")
         os.replace(tmp, dst)
-    return {"ok": True, "preview_path": str(dst), "dmin_rgb": dmin, "auto_crop": auto_crop, **controls}
+    return {
+        "ok": True,
+        "engine": "calibrated" if calib_key is not None else "density",
+        "preview_path": str(dst),
+        "dmin_rgb": dmin,
+        "auto_crop": auto_crop,
+        **controls,
+    }
 
 
 def grade_with_density_engine(
@@ -818,11 +858,17 @@ def grade_with_density_engine(
         else:
             cv.imwrite(str(preview_path), out_arr, [cv.IMWRITE_JPEG_QUALITY, 92])
 
-    recipe_path = dst.with_name(f"{dst.stem}_recipe.json")
+    from .. import __version__
+    from .calibration import file_sha256, profile_sha256
+
+    calib_digest = profile_sha256(calib_data) if calib_data is not None else ""
+    recipe_path = dst.with_name(f"{dst.name}.recipe.json")
     recipe_payload = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "engine_version": __version__,
         "engine": "calibrated" if calib_data is not None else "density",
         "source": str(src),
+        "input_sha256": file_sha256(src),
         "output": str(dst),
         "output_format": fmt,
         "scanner_profile": scanner_profile,
@@ -851,9 +897,13 @@ def grade_with_density_engine(
         "calibration_profile": (
             {
                 "source": calib_source,
+                "profile_sha256": calib_digest,
                 "model": calib_data["model"],
                 "ridge": calib_data.get("ridge"),
+                "dmin": calib_data["dmin"],
+                "weights": calib_data["weights"],
                 "loocv_mean_de00": calib_data.get("loocv_mean_de00"),
+                "reference": calib_data.get("reference"),
                 "train_metrics": calib_data.get("train_metrics"),
                 "validation_metrics": calib_data.get("validation_metrics"),
                 "metadata": calib_data.get("metadata"),
@@ -890,4 +940,15 @@ def grade_with_density_engine(
         "neutralize_highlights": bool(neutralize_highlights),
         "flip_horizontal": bool(flip_horizontal),
         "d_max": round(float(params["d_white"]), 4),
+        "calibration_sha256": calib_digest,
+        "calibration_profile": (
+            {
+                "source": calib_source,
+                "profile_sha256": calib_digest,
+                "model": calib_data["model"],
+                "metadata": calib_data.get("metadata"),
+            }
+            if calib_data is not None
+            else None
+        ),
     }

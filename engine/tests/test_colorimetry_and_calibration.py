@@ -211,3 +211,198 @@ def test_cli_calibrate_and_evaluate_subcommands(tmp_path):
     eval_payload = json.loads(res_eval.stdout)
     assert eval_payload["mean_de00"] < 1.0
     assert len(eval_payload["per_patch"]) == 24
+
+    # Identical train and validation chart SHA-256 must be rejected
+    res_dup = subprocess.run(
+        [
+            sys.executable,
+            "main.py",
+            "calibrate",
+            "--base", str(blank_tif),
+            "--chart", str(train_tif),
+            "--corners", corners_str,
+            "--val-chart", str(train_tif),
+            "--out", str(tmp_path / "dup.filmdesk_calib.json"),
+        ],
+        cwd=str(engine_dir),
+        capture_output=True,
+        text=True,
+    )
+    assert res_dup.returncode != 0
+
+
+def test_r2_desktop_http_calibration_parity_strict_validation_and_xdr_guard(tmp_path):
+    """R2 Acceptance 1: Desktop HTTP SDR output matches Python pixel-for-pixel; bad configs fail cleanly."""
+    from fastapi.testclient import TestClient
+    from filmdesk_engine.runtime import FilmDeskEngine
+    from filmdesk_engine.server import create_app
+
+    base = np.array([0.80, 0.52, 0.32], dtype=np.float64)
+    blank_tif = tmp_path / "blank.tif"
+    tif.imwrite(blank_tif, np.rint(np.broadcast_to(base, (80, 80, 3)) * 65535.0).astype(np.uint16), photometric="rgb")
+    train_tif, corners = _render_colorchecker_negative_tif(tmp_path / "train.tif", base, seed=21)
+    val_tif, _ = _render_colorchecker_negative_tif(tmp_path / "val.tif", base, seed=22)
+
+    base_info = cal.sample_film_base_roi(blank_tif)
+    train_patches, _ = cal.sample_colorchecker_patches(train_tif, corners)
+    prof = cal.fit_calibration_profile(train_patches, base_info["dmin"], model="poly2", film_stock="Fuji C400")
+    calib_file = cal.save_calibration_profile(prof, tmp_path / "c400.filmdesk_calib.json")
+
+    py_out = tmp_path / "py_calibrated.tif"
+    density.grade_with_density_engine(val_tif, output_path=py_out, calibration_profile=calib_file)
+
+    eng = FilmDeskEngine(workspace=tmp_path, initial_mode="idle")
+    eng.last_mosaic_path = str(val_tif)
+    with TestClient(create_app(eng, "tok")) as client:
+        client.headers.update({"X-Desk": "tok"})
+
+        # Missing or corrupt calibration profile must fail with 400 (never silently fall back)
+        assert client.post("/api/color/calibration-profile", json={"path": str(tmp_path / "missing.json")}).status_code == 400
+        bad_file = tmp_path / "corrupt.json"
+        bad_file.write_text('{"model": "unknown"}', encoding="utf-8")
+        assert client.post("/api/color/calibration-profile", json={"path": str(bad_file)}).status_code == 400
+        # Unknown payload field must be rejected (422), never silently ignored
+        assert client.post("/api/darktable/grade", json={"unknown_extra": 123}).status_code == 422
+
+        # Activate valid profile via HTTP, grade via HTTP, verify pixel-exact parity with Python
+        res_set = client.post("/api/color/calibration-profile", json={"path": str(calib_file)})
+        assert res_set.status_code == 200 and res_set.json()["calibration_profile_sha256"]
+
+        res_grade = client.post("/api/darktable/grade", json={"output_format": "tiff16"})
+        assert res_grade.status_code == 200
+        g = res_grade.json()
+        assert g["engine"] == "calibrated"
+        assert g["calibration_sha256"] == res_set.json()["calibration_profile_sha256"]
+        np.testing.assert_array_equal(tif.imread(g["output"]), tif.imread(py_out))
+
+        # Exporting JPEG of the same preset must not overwrite the TIFF's .recipe.json
+        res_jpg = client.post("/api/darktable/grade", json={"output_format": "jpeg"})
+        assert res_jpg.status_code == 200
+        assert Path(g["recipe_path"]).name.endswith(".tif.recipe.json")
+        assert Path(res_jpg.json()["recipe_path"]).name.endswith(".jpg.recipe.json")
+        assert Path(g["recipe_path"]).is_file() and Path(res_jpg.json()["recipe_path"]).is_file()
+
+        # XDR export while SDR calibration is active must return explicit error (not silent downgrade)
+        assert client.post("/api/hdr/export-xdr", json={"peak_nits": 1000, "negative": True}).status_code == 400
+
+        # Clear calibration profile cleanly
+        res_clr = client.post("/api/color/calibration-profile", json={"path": None})
+        assert res_clr.status_code == 200 and res_clr.json()["calibration_profile_path"] == ""
+
+
+def test_r2_gphoto_nested_alerts_flat_hash_dmin_preservation_and_blank_guard(tmp_path):
+    """R2 Acceptance 2: Nested gphoto meta alerts, flat-field SHA-256 replacement, dmin preservation, blank guard."""
+    import os
+    from fastapi.testclient import TestClient
+    from filmdesk_engine.runtime import FilmDeskEngine
+    from filmdesk_engine.server import create_app
+
+    eng = FilmDeskEngine(workspace=tmp_path, initial_mode="idle")
+    # Real gphoto.py::info() nested structure
+    eng.meta = {
+        "model": "Canon EOS 5D Mark II",
+        "fields": {
+            "shutterspeed": {"value": "1/30", "choices": ["1/30", "1/15"], "readonly": False, "label": "Shutter Speed"},
+            "iso": {"value": "100", "choices": ["100", "200"], "readonly": False, "label": "ISO Speed"},
+        },
+    }
+    flat_file = tmp_path / "flat_field.npy"
+    np.save(flat_file, np.ones((16, 16, 3), dtype=np.float32))
+    eng.flat_field_path = str(flat_file)
+
+    blank_tif = tmp_path / "blank_base.tif"
+    blank_base = np.array([0.80, 0.50, 0.30], dtype=np.float32)
+    tif.imwrite(blank_tif, np.rint(np.broadcast_to(blank_base, (120, 120, 3)) * 65535.0).astype(np.uint16), photometric="rgb")
+
+    # Image frame without exposed film border (max is much darker than blank_base)
+    h, w = 160, 160
+    grad = np.linspace(0.25, 1.35, w, dtype=np.float32)
+    img_arr = blank_base[None, None, :] * (10.0 ** (-grad[None, :, None]))
+    img_tif = tmp_path / "image_frame.tif"
+    tif.imwrite(img_tif, np.rint(np.clip(img_arr, 0.0, 1.0) * 65535.0).astype(np.uint16), photometric="rgb")
+
+    with TestClient(create_app(eng, "tok")) as client:
+        client.headers.update({"X-Desk": "tok"})
+
+        # Pure blank frame cannot be used for mode="full"
+        assert client.post("/api/color/lock-dmin", json={"source_path": str(blank_tif), "mode": "full"}).status_code == 400
+
+        # Step 1: Lock measured film base on blank frame
+        res_dmin = client.post("/api/color/lock-dmin", json={"source_path": str(blank_tif), "mode": "dmin"})
+        assert res_dmin.status_code == 200
+        np.testing.assert_allclose(res_dmin.json()["locked_dmin_rgb"], [0.80, 0.50, 0.30], atol=1e-3)
+
+        # Step 2: Lock full tone recipe on image frame -> MUST preserve measured blank dmin!
+        res_full = client.post("/api/color/lock-dmin", json={"source_path": str(img_tif), "mode": "full"})
+        assert res_full.status_code == 200
+        body = res_full.json()
+        np.testing.assert_allclose(body["locked_dmin_rgb"], [0.80, 0.50, 0.30], atol=1e-3)
+        assert body["locked_roll_recipe"]["dmin_source"] == "blank_base.tif"
+        assert body["locked_roll_recipe"]["tone_source"] == "image_frame.tif"
+        assert client.get("/api/state").json()["roll_lock_warning"] == ""
+
+        # Change nested shutter & ISO -> MUST trigger warning
+        eng.meta["fields"]["shutterspeed"]["value"] = "1/15"
+        eng.meta["fields"]["iso"]["value"] = "200"
+        eng.publish()
+        warn = client.get("/api/state").json()["roll_lock_warning"]
+        assert "1/30" in warn and "1/15" in warn and "100" in warn and "200" in warn
+
+        # Restore shutter/ISO, replace flat_field.npy with different gain -> SHA-256 mismatch MUST warn
+        eng.meta["fields"]["shutterspeed"]["value"] = "1/30"
+        eng.meta["fields"]["iso"]["value"] = "100"
+        np.save(flat_file, np.full((16, 16, 3), 1.15, dtype=np.float32))
+        eng.publish()
+        warn_flat = client.get("/api/state").json()["roll_lock_warning"]
+        assert "SHA-256" in warn_flat
+
+        # Verify active-master selection prefers newer regular mosaic over older HDR mosaic
+        old_hdr = tmp_path / "old_hdr.tif"
+        tif.imwrite(old_hdr, np.rint(np.clip(img_arr, 0.0, 1.0) * 65535.0).astype(np.uint16), photometric="rgb")
+        os.utime(old_hdr, (1_700_000_000, 1_700_000_000))
+        eng.last_hdr_mosaic = str(old_hdr)
+        eng.last_mosaic_path = str(img_tif)
+        eng.active_mosaic_path = ""
+        assert eng._resolve_active_mosaic() == str(img_tif)
+
+
+def test_r2_cross_exposure_pre_clip_ev_normalization_and_cgats_and_corners(tmp_path):
+    """R2 Acceptance 3 & 4: Ideal film ±1 EV pre-clip normalization, CGATS D50->D65, degenerate corners."""
+    ref_lin = col.colorchecker_reference_linear()
+    base = np.array([0.80, 0.52, 0.32], dtype=np.float64)
+    gamma = np.array([0.55, 0.60, 0.63], dtype=np.float64)
+
+    def ideal_film(ev: float) -> np.ndarray:
+        dens = 2.0 + gamma[None, :] * np.log10(np.clip((2.0 ** ev) * ref_lin, 1e-5, 100.0))
+        return base[None, :] * np.power(10.0, -dens)
+
+    prof = cal.fit_calibration_profile(ideal_film(0.0), base, model="matrix3x3", ridge=0.0)
+    eval_m1 = cal.evaluate_calibration_patches(ideal_film(-1.0), prof, exposure_ev_offset=-1.0)
+    eval_p1 = cal.evaluate_calibration_patches(ideal_film(+1.0), prof, exposure_ev_offset=+1.0)
+    assert eval_m1["mean_de00"] > 10.0
+    assert eval_m1["ev_normalized"]["mean_de00"] < 0.01
+    assert eval_p1["mean_de00"] > 10.0
+    assert eval_p1["ev_normalized"]["mean_de00"] < 0.01
+    assert eval_p1["out_of_gamut_patches"] >= 5
+
+    # CGATS D50 Lab loading & Bradford D50->D65 adaptation
+    ref_lab_d50 = col.xyz_to_lab(
+        col.bradford_adapt_xyz(col.srgb_linear_to_xyz(ref_lin), col.D65_WHITE_XYZ, col.D50_WHITE_XYZ),
+        col.D50_WHITE_XYZ,
+    )
+    cgats_lines = ["CGATS.17", 'DESCRIPTOR "ColorChecker24 D50"', "BEGIN_DATA_FORMAT", "SAMPLE_ID LAB_L LAB_A LAB_B", "END_DATA_FORMAT", "BEGIN_DATA"]
+    for i, (L, a, b) in enumerate(ref_lab_d50, 1):
+        cgats_lines.append(f"{i} {L:.4f} {a:.4f} {b:.4f}")
+    cgats_lines.append("END_DATA")
+    cgats_path = tmp_path / "cc24_d50.txt"
+    cgats_path.write_text("\n".join(cgats_lines), encoding="utf-8")
+    loaded_ref = col.load_colorchecker_reference(cgats_path)
+    assert loaded_ref["adaptation_method"] == "Bradford_D50_to_D65"
+    np.testing.assert_allclose(loaded_ref["ref_lab_d65"], col.colorchecker_reference_lab(), atol=1e-2)
+
+    # Degenerate / coincident / counter-clockwise corners must raise ValueError
+    chart_tif, corners = _render_colorchecker_negative_tif(tmp_path / "chart.tif", base, seed=3)
+    with pytest.raises(ValueError):
+        cal.sample_colorchecker_patches(chart_tif, [(100.0, 100.0)] * 4)
+    with pytest.raises(ValueError):
+        cal.sample_colorchecker_patches(chart_tif, list(reversed(corners)))

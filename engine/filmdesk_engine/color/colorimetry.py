@@ -11,10 +11,24 @@ References:
 """
 from __future__ import annotations
 
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
 import numpy as np
 
-# CIE D65 2-degree standard illuminant white point (Y = 1.0)
+# CIE D65 & D50 2-degree standard illuminant white points (Y = 1.0)
 D65_WHITE_XYZ = np.array([0.95047, 1.00000, 1.08883], dtype=np.float64)
+D50_WHITE_XYZ = np.array([0.96422, 1.00000, 0.82521], dtype=np.float64)
+
+# Bradford cone response matrix for chromatic adaptation (D50 <-> D65)
+_BRADFORD_M = np.array([
+    [0.8951000, 0.2664000, -0.1614000],
+    [-0.7502000, 1.7135000, 0.0367000],
+    [0.0389000, -0.0685000, 1.0296000],
+], dtype=np.float64)
+_BRADFORD_M_INV = np.linalg.inv(_BRADFORD_M)
 
 # IEC 61966-2-1 linear sRGB <-> CIE XYZ (D65)
 _SRGB_TO_XYZ = np.array([
@@ -124,18 +138,179 @@ def xyz_to_lab(xyz: np.ndarray, white_xyz: np.ndarray = D65_WHITE_XYZ) -> np.nda
     return np.stack([L, a, b], axis=-1)
 
 
+def lab_to_xyz(lab: np.ndarray, white_xyz: np.ndarray = D65_WHITE_XYZ) -> np.ndarray:
+    """Convert CIE 1976 L*a*b* to CIE XYZ (Y in [0, 1])."""
+    arr = np.asarray(lab, dtype=np.float64)
+    L, a, b = arr[..., 0], arr[..., 1], arr[..., 2]
+    fy = (L + 16.0) / 116.0
+    fx = fy + a / 500.0
+    fz = fy - b / 200.0
+    eps = 216.0 / 24389.0
+    kappa = 24389.0 / 27.0
+    xr = np.where(np.power(fx, 3.0) > eps, np.power(fx, 3.0), (116.0 * fx - 16.0) / kappa)
+    yr = np.where(L > kappa * eps, np.power((L + 16.0) / 116.0, 3.0), L / kappa)
+    zr = np.where(np.power(fz, 3.0) > eps, np.power(fz, 3.0), (116.0 * fz - 16.0) / kappa)
+    return np.stack([xr * white_xyz[0], yr * white_xyz[1], zr * white_xyz[2]], axis=-1)
+
+
+def bradford_adapt_xyz(
+    xyz: np.ndarray,
+    src_white: np.ndarray = D50_WHITE_XYZ,
+    dst_white: np.ndarray = D65_WHITE_XYZ,
+) -> np.ndarray:
+    """Apply Bradford chromatic adaptation transform between illuminant white points."""
+    arr = np.asarray(xyz, dtype=np.float64)
+    src_cone = _BRADFORD_M @ src_white
+    dst_cone = _BRADFORD_M @ dst_white
+    scale = dst_cone / src_cone
+    adapt = _BRADFORD_M_INV @ np.diag(scale) @ _BRADFORD_M
+    return arr @ adapt.T
+
+
 def srgb_linear_to_lab(rgb_lin: np.ndarray) -> np.ndarray:
     return xyz_to_lab(srgb_linear_to_xyz(np.clip(rgb_lin, 0.0, 1.0)))
 
 
 def colorchecker_reference_linear() -> np.ndarray:
-    """Return (24, 3) linear sRGB reference values for ColorChecker Classic 24."""
+    """Return (24, 3) linear sRGB reference values for ColorChecker Classic 24 (nominal 8-bit sRGB D65)."""
     return srgb_to_linear(COLORCHECKER_SRGB_U8 / 255.0)
 
 
 def colorchecker_reference_lab() -> np.ndarray:
-    """Return (24, 3) D65 CIELAB reference values for ColorChecker Classic 24."""
+    """Return (24, 3) D65 CIELAB reference values for ColorChecker Classic 24 (nominal 8-bit sRGB D65)."""
     return srgb_linear_to_lab(colorchecker_reference_linear())
+
+
+def _parse_cgats_lab(text: str) -> tuple[np.ndarray, str]:
+    """Parse 24 LAB_L / LAB_A / LAB_B rows from a CGATS / BabelColor measurement file."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    fmt_cols: list[str] = []
+    in_fmt = False
+    in_data = False
+    rows: list[list[str]] = []
+    whitepoint = "D50"
+    for ln in lines:
+        up = ln.upper()
+        if "D65" in up and ("ILLUMINANT" in up or "WHITE" in up or "DESCRIPTOR" in up):
+            whitepoint = "D65"
+        elif "D50" in up and ("ILLUMINANT" in up or "WHITE" in up or "DESCRIPTOR" in up):
+            whitepoint = "D50"
+        if up == "BEGIN_DATA_FORMAT":
+            in_fmt = True
+            continue
+        if up == "END_DATA_FORMAT":
+            in_fmt = False
+            continue
+        if up == "BEGIN_DATA":
+            in_data = True
+            continue
+        if up == "END_DATA":
+            in_data = False
+            continue
+        if in_fmt:
+            fmt_cols.extend(ln.split())
+        elif in_data:
+            rows.append(ln.split())
+    if not fmt_cols or len(rows) < 24:
+        raise ValueError("CGATS 文件缺少有效的 BEGIN_DATA_FORMAT 或 24 行数据。")
+    col_map = {name.upper(): idx for idx, name in enumerate(fmt_cols)}
+    for req in ("LAB_L", "LAB_A", "LAB_B"):
+        if req not in col_map:
+            raise ValueError(f"CGATS 文件缺少必需列：{req}")
+    il, ia, ib = col_map["LAB_L"], col_map["LAB_A"], col_map["LAB_B"]
+    lab = np.array(
+        [[float(r[il]), float(r[ia]), float(r[ib])] for r in rows[:24]],
+        dtype=np.float64,
+    )
+    return lab, whitepoint
+
+
+def load_colorchecker_reference(path: str | Path | None = None) -> dict[str, Any]:
+    """Load a versioned ColorChecker 24 reference dataset (builtin nominal, JSON, or CGATS Lab).
+
+    Returns dict with:
+        reference_id, source, reference_sha256, illuminant, adaptation_method,
+        ref_linear (24, 3), ref_lab_d65 (24, 3)
+    """
+    if path is None:
+        ref_lin = colorchecker_reference_linear()
+        ref_lab = srgb_linear_to_lab(ref_lin)
+        digest = hashlib.sha256(COLORCHECKER_SRGB_U8.tobytes()).hexdigest()
+        return {
+            "reference_id": "builtin_srgb_nominal_d65",
+            "source": "builtin",
+            "reference_sha256": digest,
+            "illuminant": "D65",
+            "adaptation_method": "none",
+            "ref_linear": ref_lin,
+            "ref_lab_d65": ref_lab,
+        }
+
+    src = Path(path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"找不到色卡参考文件：{src}")
+    raw_bytes = src.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    text = raw_bytes.decode("utf-8")
+
+    if src.suffix.lower() == ".json":
+        data = json.loads(text)
+        ref_id = str(data.get("reference_id") or src.stem)
+        illum = str(data.get("illuminant") or data.get("whitepoint") or "D50").upper()
+        if "lab" in data:
+            lab_in = np.asarray(data["lab"], dtype=np.float64)
+            if lab_in.shape != (24, 3):
+                raise ValueError("参考 JSON 的 lab 必须为 24×3。")
+            if illum == "D50":
+                xyz_d50 = lab_to_xyz(lab_in, D50_WHITE_XYZ)
+                xyz_d65 = bradford_adapt_xyz(xyz_d50, D50_WHITE_XYZ, D65_WHITE_XYZ)
+                adapt_method = "Bradford_D50_to_D65"
+            elif illum == "D65":
+                xyz_d65 = lab_to_xyz(lab_in, D65_WHITE_XYZ)
+                adapt_method = "none"
+            else:
+                raise ValueError(f"暂不支持的参考白点：{illum}（仅支持 D50 / D65）")
+            ref_lin = np.clip(xyz_to_srgb_linear(xyz_d65), 1e-4, 1.0)
+            ref_lab = xyz_to_lab(xyz_d65, D65_WHITE_XYZ)
+        elif "srgb_linear" in data:
+            ref_lin = np.clip(np.asarray(data["srgb_linear"], dtype=np.float64), 1e-4, 1.0)
+            if ref_lin.shape != (24, 3):
+                raise ValueError("参考 JSON 的 srgb_linear 必须为 24×3。")
+            ref_lab = srgb_linear_to_lab(ref_lin)
+            illum = "D65"
+            adapt_method = "none"
+        else:
+            raise ValueError("参考 JSON 必须包含 'lab' 或 'srgb_linear' 字段。")
+        return {
+            "reference_id": ref_id,
+            "source": str(src),
+            "reference_sha256": digest,
+            "illuminant": illum,
+            "adaptation_method": adapt_method,
+            "ref_linear": ref_lin,
+            "ref_lab_d65": ref_lab,
+        }
+
+    # CGATS / plain text Lab table
+    lab_in, illum = _parse_cgats_lab(text)
+    if illum == "D50":
+        xyz_d50 = lab_to_xyz(lab_in, D50_WHITE_XYZ)
+        xyz_d65 = bradford_adapt_xyz(xyz_d50, D50_WHITE_XYZ, D65_WHITE_XYZ)
+        adapt_method = "Bradford_D50_to_D65"
+    else:
+        xyz_d65 = lab_to_xyz(lab_in, D65_WHITE_XYZ)
+        adapt_method = "none"
+    ref_lin = np.clip(xyz_to_srgb_linear(xyz_d65), 1e-4, 1.0)
+    ref_lab = xyz_to_lab(xyz_d65, D65_WHITE_XYZ)
+    return {
+        "reference_id": src.stem,
+        "source": str(src),
+        "reference_sha256": digest,
+        "illuminant": illum,
+        "adaptation_method": adapt_method,
+        "ref_linear": ref_lin,
+        "ref_lab_d65": ref_lab,
+    }
 
 
 def ciede2000(

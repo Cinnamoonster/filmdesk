@@ -9,15 +9,20 @@
 
 ## 1. 一卷 36 张 Fuji C400 极简标定拍摄清单
 
-用你的胶片相机在**自然日光（或固定标准光源）**下拍摄一卷用于标定：
+用你的胶片相机在**稳定日光（或固定标准光源）**下拍摄一卷用于标定，并**明确记录两种光源**：
+1. **拍摄色卡的现场照明光源（`--scene-light`）**：决定胶片记录的场景光谱；
+2. **5D2 翻拍负片时的透射灯板光源（`--scan-light`）**：决定数码传感器如何读取胶片染料。
 
-| 格位 | 拍摄内容 | 目的 |
+| 数量 | 拍摄内容 | 用途 |
 | :---: | :--- | :--- |
-| 1–2 | 盖镜头盖（完全未曝光的空白画格） | 实测同卷真实片基与底雾 $B_c$ |
-| 3–11 | 18% 标准灰卡，$-4\text{ EV}$ 到 $+4\text{ EV}$（步进 $1\text{ EV}$） | 检查各通道感光非线性与动态范围 |
-| 12–14 | **ColorChecker Classic 24 色卡**（正常曝光、$-1\text{ EV}$、$+1\text{ EV}$） | **核心训练色卡 + 独立曝光验证色卡** |
-| 15–20 | 日光自然风景、肤色人像、纯红/纯绿/纯蓝大面积物体 | 验证日常观感与大面积纯色抗漂移 |
-| 21–24 | 夕阳 / 暖色钨丝灯室内 / 蓝调时刻 | 验证关闭高光中和后的环境色保留 |
+| 2 张 | 盖镜头盖（完全未曝光的空白画格） | 实测同卷真实片基与底雾 $B_c$，检查均匀性 |
+| 9 张 | 18% 标准灰卡，$-4\text{ EV}$ 到 $+4\text{ EV}$（步进 $1\text{ EV}$） | 检查三通道感光特性曲线与动态范围 |
+| 2 张 | **ColorChecker Classic 24 色卡（正常 0 EV）** | **1 张用于训练，1 张用于独立同曝光重复性验证** |
+| 2 张 | ColorChecker $\pm 1\text{ EV}$ | 检查跨曝光响应（配合 `--val-ev` 分开评估曝光与色差） |
+| 2 张 | ColorChecker $\pm 2\text{ EV}$ | 检查趾部、肩部与极端曝光色彩漂移 |
+| 5 张 | 日光肤色、植物、高饱和物体 | 验证日常场景还原 |
+| 4 张 | 暖色灯光、晚霞、蓝调时刻 | 验证环境光色彩还原 |
+| 10 张 | 自由实拍 | 实际摄影体验 |
 
 ---
 
@@ -27,9 +32,9 @@
 - 同一块灯板、固定亮度与色温；
 - 5D2 固定 **ISO 100**、同一光圈（如 f/8）、固定基准快门；
 - 同一支微距镜头与相同放大倍率；
-- 若启用平场校正，整卷保持平场状态一致。
+- 若启用平场校正，整卷保持平场状态一致（系统已绑定平场文件 SHA-256，替换平场文件会自动告警）。
 
-先用 FilmDesk 正常翻拍并生成各画格的 **16-bit / 32-bit 线性母版 TIFF**（`mosaic.tif` 或 `mosaic_hdr_linear.tif`）。
+先用 FilmDesk 正常翻拍并生成各画格的 **16-bit / 32-bit 线性母版 TIFF**（`mosaic.tif` 或 `mosaic_hdr_linear.tif`）。空白片基也可直接用单张线性解码 TIFF 采样，无需拼接。
 
 ---
 
@@ -37,40 +42,48 @@
 
 ### 3.1 拟合标定配置文件（`.filmdesk_calib.json`）
 
-记录色卡在线性母版中的 4 个角点像素坐标（顺时针：**左上、右上、右下、左下**，对应 ColorChecker 第 1 块深肤色左上角到第 24 块纯黑右下角），运行：
+记录色卡在线性母版中的 4 个角点像素坐标（顺时针：**左上、右上、右下、左下**，对应 ColorChecker 第 1 块深肤色左上角到第 24 块纯黑右下角），运行（注意 `--chart` 与 `--val-chart` 必须是独立画格，CLI 会校验 SHA-256 拒绝同图自测）：
 
 ```bash
 cd engine
 PYTHONPATH=. .venv/bin/python main.py calibrate \
-  --base /path/to/blank_frame/mosaic.tif \
-  --chart /path/to/chart_0ev/mosaic.tif \
+  --base /path/to/blank_frame.tif \
+  --chart /path/to/chart_0ev_train/mosaic.tif \
   --corners "120,80;1480,82;1475,980;118,976" \
-  --val-chart /path/to/chart_plus1ev/mosaic.tif \
+  --val-chart /path/to/chart_0ev_val/mosaic.tif \
   --val-corners "125,84;1485,86;1480,984;122,980" \
   --model poly2 \
   --film "Fujifilm C400" \
   --camera "Canon EOS 5D Mark II" \
-  --light "CRI95 White LED Backlight" \
+  --scene-light "Daylight D55" \
+  --scan-light "CRI95 White LED Backlight" \
   --out ./c400_5d2.filmdesk_calib.json
 ```
 
-命令会自动输出：
-- `c400_5d2.filmdesk_calib.json`：包含实测片基 $B_c$、拟合模型权重、交叉验证正则项以及训练/验证 $\Delta E_{00}$ 指标；
-- `c400_5d2_report.md`：包含 24 块色块逐一 $\Delta E_{00}$、中性灰 6 块均差、肤色 2 块均差与 P95/最大值报告。
+> 可通过 `--ref /path/to/ColorChecker24_After_Nov2014.txt` 导入官方 CGATS Lab 表或自定义 Lab JSON（自动执行 Bradford D50→D65 色适应并记录参考文件 SHA-256）。
 
-### 3.2 在独立色卡帧上复核误差
+命令会自动输出：
+- `c400_5d2.filmdesk_calib.json`：包含实测片基 $B_c$、拟合模型权重、交叉验证正则项、参考色表哈希、两种光源记录以及训练/验证 $\Delta E_{00}$ 指标；
+- `c400_5d2_report.md`：包含 24 块色块逐一 $\Delta E_{00}$、越界色块数、中性灰 6 块均差、肤色 2 块均差与 P95/最大值报告。
+
+### 3.2 在独立或跨曝光色卡帧上复核误差
 
 ```bash
 cd engine
 PYTHONPATH=. .venv/bin/python main.py evaluate \
   --calib ./c400_5d2.filmdesk_calib.json \
-  --chart /path/to/chart_minus1ev/mosaic.tif \
-  --corners "120,80;1480,82;1475,980;118,976"
+  --chart /path/to/chart_plus1ev/mosaic.tif \
+  --corners "120,80;1480,82;1475,980;118,976" \
+  --ev 1.0
 ```
 
-### 3.3 使用实测标定配置直接出片
+传入 `--ev 1.0` 时，评测器会同时输出「固定输出原始 $\Delta E_{00}$」以及「在截断到 `[0, 1]` 之前按 $2^{1.0}$ 曝光差归一后的 $\Delta E_{00}$」和越界色块数，避免将刻意改变的曝光量误判为模型色差。
 
-在 Python / `density_engine.grade_with_density_engine(..., calibration_profile="c400_5d2.filmdesk_calib.json")` 中传入该文件，引擎将跳过经验扫描仪矩阵与逐帧自动白平衡猜测，直接按实测标定模型输出 16-bit sRGB TIFF，并将标定文件哈希与 $\Delta E_{00}$ 摘要写入伴随的 `*_recipe.json`。
+### 3.3 在桌面端与 Python 中使用实测标定配置
+
+- **桌面端**：在步骤「③ 后期与 XDR」中点击 **「加载 `.filmdesk_calib.json`」**，实时预览与 SDR 16-bit TIFF / JPEG 导出将自动切换为 `calibrated` 引擎，并与 Python 直接调用逐像素一致；
+- **Python**：调用 `density_engine.grade_with_density_engine(..., calibration_profile="c400_5d2.filmdesk_calib.json")`；
+- 每次出片会在旁自动写入独立配方 `<output_filename>.recipe.json`（含输入文件 SHA-256、标定文件 SHA-256 与权重，同名 TIFF 与 JPEG 互不覆盖）。
 
 ---
 

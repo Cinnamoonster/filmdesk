@@ -28,6 +28,7 @@ from .color import (
     grade_with_darktable_preset,
     open_in_darktable,
 )
+from .color.calibration import file_sha256, load_calibration_profile, profile_sha256
 from .color.density_engine import clamp_adjustments, extract_roll_recipe
 from .color.xdr import _validate_luminance
 from .config import TOLERANCE_PRESETS, VisionThresholds, default_workspace_dir, lookup_profile
@@ -116,6 +117,7 @@ class FilmDeskEngine:
         self.stitch_progress = ""
         self.last_mosaic_path: str = ""
         self.last_hdr_mosaic: str = ""
+        self.active_mosaic_path: str = ""
         self.last_xdr_png: str = ""
         self.last_xdr_avif: str = ""
         self.bracket_count, self.bracket_step_ev = self._validate_brackets(bracket_count, bracket_step_ev)
@@ -133,6 +135,9 @@ class FilmDeskEngine:
         self.roll_lock_mode: str = "off"
         self.locked_roll_recipe: dict[str, Any] | None = None
         self.roll_lock_exposure: dict[str, Any] | None = None
+        self.calibration_profile_path: str = ""
+        self.calibration_profile_sha256: str = ""
+        self.calibration_profile_summary: dict[str, Any] | None = None
         self.auto_grade_darktable: bool = True
         self.auto_open_darktable: bool = False
         self.defer_raw: bool = True
@@ -277,6 +282,7 @@ class FilmDeskEngine:
         self.lastfile = ""
         self.last_mosaic_path = ""
         self.last_hdr_mosaic = ""
+        self.active_mosaic_path = ""
         self.last_xdr_png = ""
         self.last_xdr_avif = ""
         self.last_preview_path = ""
@@ -417,6 +423,7 @@ class FilmDeskEngine:
             "stitch_progress": self.stitch_progress,
             "last_mosaic": self.last_mosaic_path,
             "last_hdr_mosaic": self.last_hdr_mosaic,
+            "active_mosaic": self._resolve_active_mosaic(),
             "last_xdr_png": self.last_xdr_png,
             "last_xdr_avif": self.last_xdr_avif,
             "last_preview": self.last_preview_path,
@@ -432,6 +439,9 @@ class FilmDeskEngine:
             "locked_roll_recipe": self.locked_roll_recipe,
             "roll_lock_warning": self._compute_roll_lock_warning(),
             "neutralize_highlights": self.neutralize_highlights,
+            "calibration_profile_path": self.calibration_profile_path,
+            "calibration_profile_sha256": self.calibration_profile_sha256,
+            "calibration_profile_summary": self.calibration_profile_summary,
             "auto_grade_darktable": self.auto_grade_darktable,
             "auto_open_darktable": self.auto_open_darktable,
             "defer_raw": self.defer_raw,
@@ -559,6 +569,7 @@ class FilmDeskEngine:
             )
             if all_masters:
                 master = all_masters[0]
+                self.active_mosaic_path = str(master)
                 graded_tifs = sorted(
                     master.parent.glob("graded_*.tif"),
                     key=lambda p: p.stat().st_mtime,
@@ -573,6 +584,7 @@ class FilmDeskEngine:
                 prev_jpg = graded_prevs[0] if graded_prevs else master.with_name("preview_positive.jpg")
                 self.last_preview_path = str(prev_jpg) if prev_jpg.is_file() else ""
             else:
+                self.active_mosaic_path = ""
                 self.last_graded_path = ""
                 self.last_preview_path = ""
             for rec in self.history:
@@ -721,6 +733,7 @@ class FilmDeskEngine:
                         **self._grade_adjustments(),
                     )
                     self.last_hdr_mosaic = result['hdr_mosaic']
+                    self.active_mosaic_path = result['hdr_mosaic']
                     self.last_xdr_png = result['xdr_png']
                     self.last_xdr_avif = result['xdr_avif']
                     out_file = Path(result['hdr_mosaic'])
@@ -732,10 +745,12 @@ class FilmDeskEngine:
                     out_file = process_linear_stitch(folder, notify=on_progress, flat_field_path=self.flat_field_path)
                     rel = out_file.relative_to(folder)
                     self.last_mosaic_path = str(out_file)
+                    self.active_mosaic_path = str(out_file)
                 else:
                     out_file = stitch_tiff_folder(folder, notify=on_progress)
                     rel = out_file.relative_to(folder)
                     self.last_mosaic_path = str(out_file)
+                    self.active_mosaic_path = str(out_file)
                 dt_info = detect_darktable()
                 graded_ok = False
                 if self.auto_grade_darktable:
@@ -754,6 +769,7 @@ class FilmDeskEngine:
                             locked_dmin=self.locked_dmin_rgb,
                             neutralize_highlights=self.neutralize_highlights,
                             locked_recipe=self._active_locked_recipe(),
+                            calibration_profile=self.calibration_profile_path or None,
                             **self._grade_adjustments(),
                         )
                         self.last_graded_path = grade_res["output"]
@@ -772,6 +788,7 @@ class FilmDeskEngine:
                             flip_horizontal=self.flip_horizontal, locked_dmin=self.locked_dmin_rgb,
                             neutralize_highlights=self.neutralize_highlights,
                             locked_recipe=self._active_locked_recipe(),
+                            calibration_profile=self.calibration_profile_path or None,
                             **self._grade_adjustments(),
                         )
                         self.last_preview_path = prev_info["preview_path"]
@@ -815,13 +832,17 @@ class FilmDeskEngine:
     ) -> dict:
         """Serialize HTTP re-exports with stitching and session changes."""
         _validate_luminance(peak_nits)
+        if negative and self.calibration_profile_path:
+            raise ValueError(
+                "当前已启用 SDR 色卡标定配置，XDR PQ 导出暂不支持该标定模型；请先清除标定配置后再导出 XDR。"
+            )
         if not self.operation_lock.acquire(timeout=0.35):
             raise RuntimeError("相机正在执行操作，请稍等。")
         try:
             with self.lock:
                 if self.joining or self.packet.get('busy'):
                     raise RuntimeError("当前正在拍摄、拼接或导出，请稍等。")
-                target = mosaic_path or self.last_hdr_mosaic or self.last_mosaic_path
+                target = mosaic_path or self._resolve_active_mosaic()
                 if not target:
                     raise ValueError("当前没有可导出的线性拼接 TIFF。")
                 self.joining = True
@@ -864,7 +885,7 @@ class FilmDeskEngine:
         with self.operation_lock:
             if self.joining or self.packet.get("busy"):
                 raise RuntimeError("当前正在拍摄、拼接或导出，请稍等。")
-            target = self.last_hdr_mosaic or self.last_mosaic_path
+            target = self._resolve_active_mosaic()
             if not target and require_mosaic:
                 raise ValueError("请先完成线性拼接。")
             controls = clamp_adjustments(
@@ -879,6 +900,7 @@ class FilmDeskEngine:
                     flip_horizontal=self.flip_horizontal, locked_dmin=self.locked_dmin_rgb,
                     neutralize_highlights=self.neutralize_highlights,
                     locked_recipe=self._active_locked_recipe(),
+                    calibration_profile=self.calibration_profile_path or None,
                     auto_crop=crop, **controls,
                 )
                 self.last_preview_path = result["preview_path"]
@@ -934,6 +956,42 @@ class FilmDeskEngine:
         self.publish()
         return {"ok": True, "flip_horizontal": self.flip_horizontal}
 
+    def _resolve_active_mosaic(self) -> str:
+        """Return the active linear master, preferring explicit active_mosaic_path or the newest existing master."""
+        if self.active_mosaic_path and Path(self.active_mosaic_path).is_file():
+            return self.active_mosaic_path
+        cands: list[tuple[float, str]] = []
+        for p in (self.last_hdr_mosaic, self.last_mosaic_path):
+            if p and Path(p).is_file():
+                try:
+                    cands.append((Path(p).stat().st_mtime, p))
+                except OSError:
+                    pass
+        if cands:
+            cands.sort(key=lambda item: item[0], reverse=True)
+            return cands[0][1]
+        return self.last_hdr_mosaic or self.last_mosaic_path or ""
+
+    def _read_meta_field(self, key: str) -> str:
+        """Read camera setting from real gphoto.py nested meta['fields'][key]['value'] or flat fallback."""
+        fields = self.meta.get("fields")
+        if isinstance(fields, dict):
+            entry = fields.get(key)
+            if isinstance(entry, dict) and entry.get("value") is not None:
+                return str(entry["value"]).strip()
+            if entry is not None and not isinstance(entry, dict):
+                return str(entry).strip()
+        val = self.meta.get(key)
+        return str(val).strip() if val is not None else ""
+
+    def _flat_field_sha256(self) -> str:
+        if not self.flat_field_path or not Path(self.flat_field_path).is_file():
+            return ""
+        try:
+            return file_sha256(self.flat_field_path)
+        except OSError:
+            return ""
+
     def _active_locked_recipe(self) -> dict[str, Any] | None:
         return self.locked_roll_recipe if self.roll_lock_mode == "full" else None
 
@@ -942,27 +1000,76 @@ class FilmDeskEngine:
             return ""
         diffs: list[str] = []
         locked_shutter = str(self.roll_lock_exposure.get("shutter") or "")
-        cur_shutter = str(self.meta.get("shutterspeed") or "")
+        cur_shutter = self._read_meta_field("shutterspeed")
         if locked_shutter and cur_shutter and locked_shutter != cur_shutter:
             diffs.append(f"快门 {locked_shutter} → {cur_shutter}")
+        elif bool(locked_shutter) != bool(cur_shutter):
+            diffs.append(f"快门 {locked_shutter or '未知'} → {cur_shutter or '未知'}")
         locked_iso = str(self.roll_lock_exposure.get("iso") or "")
-        cur_iso = str(self.meta.get("iso") or "")
+        cur_iso = self._read_meta_field("iso")
         if locked_iso and cur_iso and locked_iso != cur_iso:
             diffs.append(f"ISO {locked_iso} → {cur_iso}")
+        elif bool(locked_iso) != bool(cur_iso):
+            diffs.append(f"ISO {locked_iso or '未知'} → {cur_iso or '未知'}")
         locked_flat = bool(self.roll_lock_exposure.get("flat_field_active", False))
         cur_flat = bool(self.flat_field_path)
         if locked_flat != cur_flat:
             diffs.append(f"平场 {'开' if locked_flat else '关'} → {'开' if cur_flat else '关'}")
-        if not diffs:
-            return ""
-        return f"当前翻拍条件与锁卷基准不一致（{'；'.join(diffs)}），跨格片基与密度可能发生偏移。"
+        elif locked_flat and cur_flat:
+            locked_hash = str(self.roll_lock_exposure.get("flat_field_sha256") or "")
+            cur_hash = self._flat_field_sha256()
+            if locked_hash and cur_hash and locked_hash != cur_hash:
+                diffs.append("平场增益文件已更换（SHA-256 变更）")
+        if diffs:
+            return f"当前翻拍条件与锁卷基准不一致（{'；'.join(diffs)}），跨格片基与密度可能发生偏移。"
+        return ""
+
+    def set_calibration_profile(self, path: str | None) -> dict[str, Any]:
+        """Load and strictly validate a measured .filmdesk_calib.json profile (or clear when empty)."""
+        if not path:
+            self.calibration_profile_path = ""
+            self.calibration_profile_sha256 = ""
+            self.calibration_profile_summary = None
+            self.note = "已清除实测标定配置，恢复默认密度引擎。"
+            self.publish()
+            return {
+                "ok": True,
+                "calibration_profile_path": "",
+                "calibration_profile_sha256": "",
+                "calibration_profile_summary": None,
+            }
+        resolved = str(Path(path).expanduser().resolve())
+        data = load_calibration_profile(resolved)
+        digest = profile_sha256(data)
+        summary = {
+            "source": resolved,
+            "profile_sha256": digest,
+            "model": data["model"],
+            "dmin": data["dmin"],
+            "loocv_mean_de00": data.get("loocv_mean_de00"),
+            "train_metrics": data.get("train_metrics"),
+            "validation_metrics": data.get("validation_metrics"),
+            "metadata": data.get("metadata"),
+        }
+        self.calibration_profile_path = resolved
+        self.calibration_profile_sha256 = digest
+        self.calibration_profile_summary = summary
+        film = (data.get("metadata") or {}).get("film_stock") or Path(resolved).name
+        self.note = f"已加载实测标定配置（{film} · {data['model']}），预览与 SDR 导出将直接启用 calibrated 引擎。"
+        self.publish()
+        return {
+            "ok": True,
+            "calibration_profile_path": self.calibration_profile_path,
+            "calibration_profile_sha256": self.calibration_profile_sha256,
+            "calibration_profile_summary": self.calibration_profile_summary,
+        }
 
     def set_neutralize_highlights(self, enabled: bool) -> dict[str, Any]:
         self.neutralize_highlights = bool(enabled)
         self.note = (
             "已开启高光自动中和（默认中性白平衡策略）。"
             if self.neutralize_highlights
-            else "已关闭高光自动中和，保留夕阳/暖光/雪景等真实环境色偏。"
+            else "已关闭高光自动中和（保留通道斜率为 1，配合独立实测片基可更好保留环境色偏）。"
         )
         self.publish()
         return {"ok": True, "neutralize_highlights": self.neutralize_highlights}
@@ -977,21 +1084,25 @@ class FilmDeskEngine:
         if source_path:
             target_path = Path(source_path).expanduser().resolve()
             source_label = target_path.name
-        elif self.last_hdr_mosaic or self.last_mosaic_path:
-            target_path = Path(self.last_hdr_mosaic or self.last_mosaic_path).expanduser().resolve()
-            source_label = f"拼接母版（{self.session_name or target_path.parent.name}）"
-        elif self.out is not None:
-            checks = sorted(self.out.glob("check_*.CR2"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if not checks:
-                checks = sorted(self.out.glob("tile_*.CR2"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if checks:
-                target_path = checks[0]
-                source_label = f"原片 {target_path.name}"
+        else:
+            active_master = self._resolve_active_mosaic()
+            if active_master:
+                target_path = Path(active_master).expanduser().resolve()
+                source_label = f"拼接母版（{self.session_name or target_path.parent.name}）"
+            elif self.out is not None:
+                checks = sorted(self.out.glob("check_*.CR2"), key=lambda p: p.stat().st_mtime, reverse=True)
+                if not checks:
+                    checks = sorted(self.out.glob("tile_*.CR2"), key=lambda p: p.stat().st_mtime, reverse=True)
+                if checks:
+                    target_path = checks[0]
+                    source_label = f"原片 {target_path.name}"
 
         capture_binding = {
-            "shutter": str(self.meta.get("shutterspeed") or ""),
-            "iso": str(self.meta.get("iso") or ""),
+            "shutter": self._read_meta_field("shutterspeed"),
+            "iso": self._read_meta_field("iso"),
             "flat_field_active": bool(self.flat_field_path),
+            "flat_field_sha256": self._flat_field_sha256(),
+            "master_path": str(target_path) if target_path is not None else "",
         }
 
         if target_path is None or not target_path.is_file():
@@ -1012,20 +1123,28 @@ class FilmDeskEngine:
             raise ValueError("当前没有可供采样片基的拼接母版或 RAW 原片，请先拍一张测光片头或完成拼接。")
 
         if mode == "full" and target_path.suffix.lower() in (".tif", ".tiff"):
+            # Preserve previously measured film-base Dmin instead of overwriting it from an image frame.
+            preserved_dmin = list(self.locked_dmin_rgb) if (self.locked_dmin_rgb and len(self.locked_dmin_rgb) == 3) else None
+            dmin_source = self.locked_dmin_source if preserved_dmin is not None else source_label
             recipe = extract_roll_recipe(
                 target_path,
                 scanner_profile=self.scanner_profile,
                 preset_id=self.darktable_preset,
                 neutralize_highlights=self.neutralize_highlights,
+                locked_dmin=preserved_dmin,
             )
+            recipe["dmin_source"] = dmin_source
+            recipe["tone_source"] = source_label
             recipe["capture_binding"] = capture_binding
             self.locked_roll_recipe = recipe
             self.roll_lock_mode = "full"
             self.roll_lock_exposure = capture_binding
             self.locked_dmin_rgb = [round(float(x), 5) for x in recipe["dmin"]]
-            self.locked_dmin_source = source_label
+            self.locked_dmin_source = dmin_source
             self.last_dmin_rgb = self.locked_dmin_rgb
-            self.note = f"已锁定整卷全套参数（片基/黑位/斜率/白点，基准：{source_label}），同卷跨格将零漂移一致出片。"
+            self.note = (
+                f"已锁定整卷全套参数（片基：{dmin_source}；阶调参考：{source_label}），同卷跨格将零漂移一致出片。"
+            )
             self.publish()
             return {
                 "ok": True,
@@ -1075,21 +1194,26 @@ class FilmDeskEngine:
         mosaic_path: str | None = None,
         scanner_profile: str | None = None,
         flip_horizontal: bool | None = None,
+        calibration_profile: str | None = None,
     ) -> dict[str, Any]:
-        """Serialize physical density-domain grading with stitching/capture."""
+        """Serialize physical density-domain or calibrated grading with stitching/capture."""
         if preset_id not in FILM_STOCK_PRESETS:
             raise ValueError(f"不支持的胶卷预设：{preset_id}")
         prof = scanner_profile or self.scanner_profile
         if prof not in SCANNER_PROFILES:
             raise ValueError(f"不支持的扫描仪色彩内核：{prof}")
         flip = self.flip_horizontal if flip_horizontal is None else bool(flip_horizontal)
+        active_calib = calibration_profile if calibration_profile is not None else (self.calibration_profile_path or None)
+        if active_calib is not None:
+            # Strict validation before claiming lock so missing/corrupt profiles never silently fall back.
+            load_calibration_profile(active_calib)
         if not self.operation_lock.acquire(timeout=2.0):
             raise RuntimeError("相机正在执行操作，请稍等。")
         try:
             with self.lock:
                 if self.joining or self.packet.get("busy"):
                     raise RuntimeError("当前正在拍摄、拼接或导出，请稍等。")
-                target = mosaic_path or self.last_hdr_mosaic or self.last_mosaic_path
+                target = mosaic_path or self._resolve_active_mosaic()
                 if not target:
                     raise ValueError("当前没有可去色罩的线性拼接 TIFF，请先完成拼接。")
                 self.joining = True
@@ -1101,7 +1225,11 @@ class FilmDeskEngine:
             self.flip_horizontal = flip
             label = FILM_STOCK_PRESETS[preset_id]["short_label"]
             scanner_label = SCANNER_PROFILES[prof]["short_label"]
-            self.stitch_progress = f"正在使用 {scanner_label} · {label} 物理密度引擎出片…"
+            self.stitch_progress = (
+                "正在使用实测标定配置（calibrated）出片…"
+                if active_calib is not None
+                else f"正在使用 {scanner_label} · {label} 物理密度引擎出片…"
+            )
             self.note = self.stitch_progress
             self.publish()
         finally:
@@ -1116,6 +1244,7 @@ class FilmDeskEngine:
                 locked_dmin=self.locked_dmin_rgb,
                 neutralize_highlights=self.neutralize_highlights,
                 locked_recipe=self._active_locked_recipe(),
+                calibration_profile=active_calib,
                 **self._grade_adjustments(),
             )
             self.last_graded_path = res["output"]
