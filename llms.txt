@@ -1,39 +1,42 @@
 # FilmDesk Studio
 
-> Open-source tethered multi-tile camera film scanning desktop application (macOS, Tauri 2 + React 19 + Python 3.12) replacing motorized copy stands and dedicated commercial film scanners with free-hand gap-radar stitching, 32-bit float HDR merging, Beer-Lambert physical C-41 density-domain negative inversion, and Apple XDR Rec.2020 PQ output.
+> Open-source tethered multi-tile camera film scanning desktop application (macOS, Tauri 2 + React 19 + Python 3.12) for free-hand gap-radar stitching, 32-bit float HDR merging, optical-density C-41 negative inversion, ColorChecker CIEDE2000 calibration, and Rec.2020 PQ output.
 
 Repository: https://github.com/Cinnamoonster/filmdesk
-License: MIT
-Keywords: film-scanning, camera-scanning, analog-photography, c41-negative-inversion, beer-lambert-density, noritsu-hs1800, frontier-sp3000, hasselblad-flextight-x5, hdr-stitching, sift-kabsch, flat-field-calibration, apple-xdr, rec2020-pq, libgphoto2, darktable, tauri, python
+License: MIT (bundled third-party reference datasets: Apache-2.0 & BSD-3-Clause; see THIRD_PARTY_LICENSES.md)
+Keywords: film-scanning, camera-scanning, analog-photography, c41-negative-inversion, optical-density, colorchecker-calibration, ciede2000, spectral-sensitivity, hdr-stitching, sift-kabsch, flat-field-calibration, rec2020-pq, libgphoto2, darktable, tauri, python
 
-## What Problem FilmDesk Solves
-- High-resolution 135 (35mm) and 120 medium-format film digitization using a stationary macro DSLR/mirrorless camera and a hand-pushed flat film holder (no motorized XY stage required).
-- Free-hand live stitching guidance ("Free-Scan & Gap Radar") with ORB tracking and stillness auto-trigger.
-- 14-bit Bayer RAW + EXIF-aware HDR bracketing metering and 3x/5x software shutter bracketing fused into 32-bit float linear radiance mosaics (with Deferred-CR2 USB capture mode to prevent camera buffer stalls).
-- Logarithmic optical-density C-41 negative inversion engine with empirical 3x3 crosstalk-unmixing matrices, shoulder/toe curves, 3 scanner style presets (Noritsu HS-1800, Fujifilm Frontier SP-3000, Hasselblad Flextight X5 style), and 16 film-look presets. Clearly separates raw linear archival capture (32-bit float linear negative TIFF + CR2) from empirical look rendering (full ColorChecker ΔE00 camera-film calibration is planned for the next phase).
-- Flat-field vignette/backlight calibration (applied in float32 AFTER HDR saturation detection and bracket merging), automatic inscribed-rectangle frame cropping, full-parameter roll lock (`Dmin + d_floor + slope + d_white + xdr_anchor` with capture exposure mismatch warnings), optional highlight-neutralization toggle, reproducible `*_recipe.json` sidecars, emulsion-up horizontal mirroring, 46ms live exposure/warmth/tint preview sliders, and 16-bit Rec.2020 PQ (W3C PNGv3 cICP 9/16/0/1) + 10-bit PQ AVIF Apple XDR delivery.
+## What FilmDesk Does (and Clear Evidence Boundaries)
+- **Linear Archival Capture**: 14-bit unprofiled Bayer RAW decoding (`user_wb=[1,1,1,1]`, `gamma=(1,1)`), Deferred-CR2 USB capture, 3x/5x shutter bracketing fused into `float32` linear radiance BEFORE float32 flat-field gain application, and SIFT + Kabsch global rigid stitching into 16/32-bit linear negative TIFF masters.
+- **3-Step Fixed Workflow & Anti-Drift Capture Guard**: Guides users through (1) blank backlight flat-field calibration -> (2) unexposed film-base metering & `Dmin` lock -> (3) locked-roll capture. Persists roll state atomically in workspace `roll_state.json`, binds shutter/ISO/aperture (parsed from real nested `libgphoto2` fields) and flat-field SHA-256, blocks accidental exposure changes while locked, and disarms/blocks `_shoot` on physical dial drift.
+- **Three Explicitly Separated Color Rendering Modes**:
+  1. `density` (Empirical Style Presets): Optical-density inversion with 3 scanner reference styles (`noritsu_hs1800`, `frontier_sp3000`, `flextight_x5`) and 16 film-look presets, full-parameter roll lock (`dmin` + `d_floor` + `slope` + `d_white` + `xdr_anchor`, preserving measured blank film base), optional highlight-neutralization toggle, auto frame crop, and 46ms live exposure/warmth/tint preview. Empirical starting points — not instrument-calibrated commercial scanner clones.
+  2. `theoretical_prior` (Camera SSF x CIE Backlight Prior): Uses 52 bundled Apache-2.0 camera spectral sensitivities (`AcademySoftwareFoundation/rawtoaces-data`) and 8 BSD-3-Clause CIE 015:2018 illuminants (`colour-science/colour`) to compute damped row-normalized 3x3 unmixing matrices and blue-channel attenuation diagnostics. Explicitly tagged `theoretical_prior` (not real-film calibration).
+  3. `calibrated` (Measured ColorChecker Regression): Pure-NumPy ISO/CIE 11664-6 CIEDE2000 evaluator (verified against Sharma et al. 2005), official `cc24_after2014` & `cc24_before2014` D50 Lab tables (Bradford D50->D65) plus CGATS/JSON import, regularized `matrix3x3`/`poly2` LOOCV fitter, pre-clip cross-exposure EV normalization, and an in-app 4-corner visual ColorChecker wizard. Identical pixel output between desktop HTTP and Python; strict 400/422 errors on bad configs; no silent fallback on XDR.
+- **Reproducible Sidecars**: Every graded export writes a non-overlapping `<output_filename>.recipe.json` with input/profile SHA-256, engine version, and full weights/parameters.
 
 ## Key Files for Agents & Contributors
-- [README.md](README.md): Full bilingual-searchable overview, real-scan comparisons, quick start, and architecture.
-- [CONTRIBUTING.md](CONTRIBUTING.md): How to add new camera models (Sony/Nikon/Canon R/Fuji), film stock presets, or scanner calibration matrices.
-- [docs/PRD.md](docs/PRD.md): Full product requirements and safety invariants.
-- [engine/filmdesk_engine/config.py](engine/filmdesk_engine/config.py): Certified camera profiles, sensor widths, film formats, and vision thresholds.
-- [engine/filmdesk_engine/camera/gphoto.py](engine/filmdesk_engine/camera/gphoto.py): libgphoto2 tethered backend, shutter bracketing, Deferred-CR2 capture.
-- [engine/filmdesk_engine/stitch/linear.py](engine/filmdesk_engine/stitch/linear.py): Linear Bayer RAW decoding and flat-field gain calibration.
-- [engine/filmdesk_engine/stitch/hdr.py](engine/filmdesk_engine/stitch/hdr.py): 32-bit float multi-exposure HDR fusion.
-- [engine/filmdesk_engine/stitch/mosaic.py](engine/filmdesk_engine/stitch/mosaic.py): SIFT + Kabsch global rigid alignment and streaming Lanczos4 blending.
-- [engine/filmdesk_engine/color/density_engine.py](engine/filmdesk_engine/color/density_engine.py): Beer-Lambert density-domain inversion, 3 commercial scanner profiles, auto frame crop, and 46ms live preview sliders.
-- [engine/filmdesk_engine/color/darktable.py](engine/filmdesk_engine/color/darktable.py): 16 film stock presets (`FILM_STOCK_PRESETS`) and optional Darktable 5.x GUI / negadoctor bridge.
-- [engine/filmdesk_engine/color/xdr.py](engine/filmdesk_engine/color/xdr.py): Apple XDR 16-bit Rec.2020 PQ PNG (`cICP`/`cLLI`/`mDCV`) and 10-bit AVIF encoder.
-- [engine/filmdesk_engine/runtime.py](engine/filmdesk_engine/runtime.py): Single-owner camera/session state machine and safety guardrails.
-- [engine/filmdesk_engine/server.py](engine/filmdesk_engine/server.py): Local loopback FastAPI + WebSocket server.
-- [app/src/components/StitchPanel.tsx](app/src/components/StitchPanel.tsx): Stage 3 darkroom lightbox, scanner profile switcher, roll-lock Dmin, auto crop, live sliders, and XDR export UI.
+- [README.md](README.md): Grounded overview, 3-step workflow, scientific boundaries, quick start, and architecture.
+- [CONTRIBUTING.md](CONTRIBUTING.md): Community call for measured `.filmdesk_calib.json` profiles, paired scans, and new camera body support.
+- [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md): License attribution for `rawtoaces-data` (Apache-2.0) and `colour-science` (BSD-3-Clause).
+- [docs/REFERENCES.md](docs/REFERENCES.md): Academic papers (Berns & Shyu, Trumpy & Flueckiger, Luo/Sharma CIEDE2000), SMPTE APD/ADX standards, and prior art.
+- [docs/CALIBRATION_GUIDE.md](docs/CALIBRATION_GUIDE.md): 36-frame test roll protocol (2 independent 0 EV charts + +/-1/+/-2 EV + dual light-source logging).
+- [engine/filmdesk_engine/data/](engine/filmdesk_engine/data/): Bundled 52 camera SSFs, 8 CIE illuminants, and official ColorChecker24 Lab tables.
+- [engine/filmdesk_engine/color/colorimetry.py](engine/filmdesk_engine/color/colorimetry.py): Pure-NumPy CIE XYZ/Lab, Bradford D50<->D65, CIEDE2000, and CGATS/builtin ColorChecker loader.
+- [engine/filmdesk_engine/color/calibration.py](engine/filmdesk_engine/color/calibration.py): Blank base ROI & convex 4-corner ColorChecker sampler, LOOCV ridge fitter, raw + pre-clip EV-normalized evaluation.
+- [engine/filmdesk_engine/color/spectral_prior.py](engine/filmdesk_engine/color/spectral_prior.py): 52-camera Beer-Lambert spectral integral prior & blue-channel loss diagnostics.
+- [engine/filmdesk_engine/color/density_engine.py](engine/filmdesk_engine/color/density_engine.py): Density-domain, theoretical-prior, and calibrated SDR renderer + `.recipe.json` writer.
+- [engine/filmdesk_engine/runtime.py](engine/filmdesk_engine/runtime.py): Single-owner state machine, `roll_state.json` persistence, anti-drift capture guard, and safety invariants.
+- [engine/filmdesk_engine/server.py](engine/filmdesk_engine/server.py): Local loopback FastAPI + WebSocket server with strict Pydantic validation.
+- [app/src/components/CalibrationPanel.tsx](app/src/components/CalibrationPanel.tsx): 3-step calibration workflow UI, optical diagnostics, and anti-drift guard control.
+- [app/src/components/ChartCalibrationModal.tsx](app/src/components/ChartCalibrationModal.tsx): Interactive 4-corner ColorChecker calibration wizard with live 4x6 SVG patch overlay and CIEDE2000 report card.
+- [app/src/components/StitchPanel.tsx](app/src/components/StitchPanel.tsx): Stage 3 lightbox, 3-mode color switcher, roll lock, auto crop, live sliders, and XDR export UI.
 
 ## Safety Invariants
 1. Never auto-refire the shutter if an exposure may have already been triggered.
 2. Never delete files from camera CF/SD memory cards (`file_delete` is forbidden).
-3. All RAW/deliverable writes are atomic (`.part` + `fsync` + magic-byte check + `os.replace`).
+3. All RAW, roll-state, and deliverable writes are atomic (`.part` + `fsync` + `os.replace`).
 
 ## Verification Commands
-- Backend tests (hardware-free): `cd engine && PYTHONPATH=. .venv/bin/pytest -q` (104 tests)
+- Backend tests (hardware-free): `cd engine && PYTHONPATH=. .venv/bin/pytest -q` (119 tests)
 - Frontend production build: `cd app && npm run build`

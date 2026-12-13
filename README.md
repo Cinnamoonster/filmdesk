@@ -2,109 +2,94 @@
 
 # FilmDesk Studio
 
-### 开源超亿像素胶片多图拼接翻拍 · 物理密度域去色罩 · Apple XDR 真 HDR 桌面工作台
+### 开源胶片多图拼接翻拍 · 对数密度域反相 · 实测色卡标定与 HDR 桌面工作台
 
-**Open-Source Tethered Multi-Tile Camera Film Scanning, 32-bit Linear HDR Stitching, Beer-Lambert C-41 Negative Inversion (Noritsu HS-1800 / Frontier SP-3000 / Flextight X5), and Apple XDR Rec.2020 PQ Mastering Studio.**
+**Open-Source Tethered Multi-Tile Camera Film Scanning, 32-bit Linear HDR Stitching, Optical-Density C-41 Inversion, ColorChecker CIEDE2000 Calibration, and Rec.2020 PQ Mastering (macOS).**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-2ea043.svg)](LICENSE)
 [![Platform: macOS](https://img.shields.io/badge/Platform-macOS%20(Tauri%202%20%2B%20Python%203.12)-1f6feb.svg)](#-环境准备与快速开始)
-[![Tests: 104 Passing](https://img.shields.io/badge/Tests-104%20Passed-2ea043.svg)](#架构与核心模块)
-[![HDR: 32-bit Float & XDR PQ](https://img.shields.io/badge/HDR-32--bit%20Float%20%26%20Apple%20XDR%201000nit-d29922.svg)](#-apple-xdr-真-hdr-交付rec2020--pq-st-2084)
-[![PRs Welcome](https://img.shields.io/badge/PRs-Welcome%20(Cameras%20%26%20Film%20Stocks)-8957e5.svg)](CONTRIBUTING.md)
+[![Tests: 119 Passing](https://img.shields.io/badge/Tests-119%20Passed-2ea043.svg)](#架构与核心模块)
+[![HDR: 32-bit Float & XDR PQ](https://img.shields.io/badge/HDR-32--bit%20Float%20%26%20Rec.2020%20PQ-d29922.svg)](#核心能力)
+[![PRs Welcome](https://img.shields.io/badge/PRs-Welcome%20(Calibrations%20%26%20Cameras)-8957e5.svg)](CONTRIBUTING.md)
 
 <br/>
 
-<img src="docs/assets/hero-c400-result.jpg" alt="FilmDesk Studio — Canon EOS 5D Mark II 6-Tile 32-bit HDR Scan of Fujifilm C400 rendered with Noritsu HS-1800 Engine" width="94%" />
+<img src="docs/assets/hero-c400-result.jpg" alt="FilmDesk Studio — Canon EOS 5D Mark II 6-Tile 32-bit HDR Scan of Fujifilm C400" width="94%" />
 
-*实拍样片：Nikon 35Ti · Fujifilm C400 负片 → Canon EOS 5D Mark II 微距 6 格 × 3 档包围（±2.0 EV）手推翻拍 → FilmDesk 32-bit 刚体拼接 + 诺日士 HS-1800 物理密度引擎 + 一键自动裁切直出（6,000 万+ 像素无损母版）*
+*实拍样片：Nikon 35Ti · Fujifilm C400 负片 → Canon EOS 5D Mark II 微距 6 格 × 3 档包围（±2.0 EV）手推翻拍 → FilmDesk 32-bit 刚体拼接 + 诺日士参考风格预设 + 自动裁切直出（6,000 万+ 像素线性母版）*
 
 </div>
 
 ---
 
-## 为什么做 FilmDesk Studio？
+## 这是什么，解决什么实际问题？
 
-翻拍胶片长期存在一个「不可能三角」：
-- **花上万元买电控 XY 滑台 / 哈苏 Flextight / 诺日士 HS-1800**？成本极高、维护困难、老旧接口难以接入现代 macOS；
-- **单张相机翻拍**？135 尚可，一旦拍 120 中画幅或追求高倍微距解析力，单张像素与镜头边缘锐度捉襟见肘，且传统单曝光容易在高密度云层/暗部片基之间顾此失彼；
-- **普通去色罩插件**？把相机原生 RAW 当作 sRGB 直接反相，不仅无法分离 C-41 三层染料的光谱串扰（画面发灰、低饱和或云层偏黄），也无法真正发挥 MacBook Pro / Pro Display XDR 屏幕的 1000–1600 nit 硬件动态范围。
+FilmDesk Studio 是一套面向 macOS 的本地桌面翻拍工作台，目标是用**一台支持 `libgphoto2` 的数码相机 + 微距镜头 + 平底手推片夹 + 普通高显指灯板**，低成本完成高质量、可复现的胶片数字化：
 
-**FilmDesk Studio 用纯软件计算光学与辐射度管线打破这个三角**：
-你只需要一台支持 `libgphoto2` 的数码相机 + 微距镜头 + 普通高显指灯板 + **平底手推片夹**，就能获得：
-1. **免电控滑台的亿级像素多图拼接**（屏幕实时缺口雷达引导手推，停稳即自动拍）；
-2. **媲美商用冲印机（Noritsu HS-1800 / Frontier SP-3000 / Flextight X5）的对数密度域去色罩色彩**；
-3. **16-bit 归档 TIFF + Apple XDR 1000 nit 真 HDR（Rec.2020 PQ）同步交付**。
+- **免电控滑台的多图拼接**：通过实时取景特征追踪与缺口雷达引导手推片夹，停稳后自动触发快门，用 135 机身拍出覆盖 135/120 画幅的高分辨率无缝拼接图；
+- **干净的线性归档母版**：原生 14-bit Bayer RAW 等增益解码、多档快门包围 `float32` HDR 融合、融合后浮电平场消除暗角与灯板不均，留下可长期重算的 16/32-bit 线性负片 TIFF 与原始 RAW；
+- **可重复的整卷流程与防漂移保护**：把「拍灯板平场 → 拍空白片头锁片基与基准快门 → 固定条件翻拍整卷」固化进 App，并内置拍摄期防漂移拦截（防止误碰机身快门/ISO/光圈或更换平场文件）；
+- **三层解耦的色彩渲染路径**：同时提供「经验风格预设」「基于 52 款公开相机 SSF 的理论光谱先验」与「基于实拍 ColorChecker 24 色卡的 CIEDE2000 回归标定」，并支持 16-bit SDR TIFF/JPEG 与 Rec.2020 PQ HDR 输出。
 
 ---
 
-## 实拍效果对比
+## 实拍样片与科学边界说明
 
-### 1. 32-bit 线性橙罩负片母版 → 比尔-朗伯物理密度域直出正片
-<img src="docs/assets/pipeline-comparison.jpg" alt="Raw 32-bit Linear C-41 Negative vs FilmDesk Beer-Lambert Physical Density Engine" width="100%" />
+### 1. 32-bit 线性负片母版 → 对数密度域反相直出（经验风格预设）
+<img src="docs/assets/pipeline-comparison.jpg" alt="Raw 32-bit Linear C-41 Negative vs FilmDesk Optical-Density Inversion" width="100%" />
 
-### 2. 三大商用扫描仪风格预设实时切换（同底片 · 零手动调色）
-<img src="docs/assets/scanner-profiles-compare.jpg" alt="Noritsu HS-1800 vs Fujifilm Frontier SP-3000 vs Hasselblad Flextight X5 Scanner Style Presets" width="100%" />
+### 2. 三种扫描仪参考风格预设对比（同底片 · 经验参数起点）
+<img src="docs/assets/scanner-profiles-compare.jpg" alt="Noritsu HS-1800 vs Fujifilm Frontier SP-3000 vs Hasselblad Flextight X5 Style Presets" width="100%" />
 
-> **科学边界说明**：FilmDesk 明确区分 **「线性数字化归档母版」**（未反相的原始 RAW + 32-bit 浮点线性拼接 TIFF，真正用于长期留底与后续标定重算）与 **「经验密度域风格渲染」**（以下扫描仪与胶卷预设基于对数光密度域的 3×3 经验解串扰矩阵与特征曲线，参考商用机扫视觉审美调校，**尚非经过标准色卡 ΔE00 实测标定的仪器级逆向还原**）。
-
-- **Noritsu HS-1800 风格（默认）**：参考冲印店 HS-1800 视觉风格调校，宽动态、清透中性白点与干净颗粒；
-- **Frontier SP-3000 风格**：中高反差经验特征曲线、暖阳高光与微青暗部，并附带 **Oklab 仅色度颗粒平滑**（保留亮度锐度与胶片颗粒感）；
-- **Flextight X5 风格**：平直宽容度预设，留出更多高暗部调色余量（若追求无损长期归档，请以拼接输出的 32-bit 线性负片 TIFF 与原始 CR2 为准）。
+> **务实的科学边界说明**
+> - **线性归档母版**（原始 CR2 + 未反相的 16/32-bit 线性拼接 TIFF）才是底片信息的真实留底；
+> - 内置的 3 款扫描仪参考风格（`Noritsu HS-1800` / `Frontier SP-3000` / `Flextight X5`）与 16 款胶卷预设属于**对数光密度域的经验参数起点**，方便没有色卡时快速出片，**不是**经过仪器标定的商业扫描仪硬件复刻；
+> - 内置的 52 款相机 SSF 光谱先验属于**理论物理先验（`theoretical_prior`）**，反映传感器与标准灯板的光谱特性，同样**不等同于**某卷具体胶片的实拍标定；
+> - 若追求可量化的客观色差（$\Delta E_{00}$），请用同一卷胶片实拍空白片基 + ColorChecker Classic 24 色卡，通过 App 内置的 4 角点选向导或 `main.py calibrate` 生成实测 `.filmdesk_calib.json` 配置。
 
 ---
 
-## 核心技术管线
+## 标准翻拍工作流（如何稳定扫完一整卷）
 
 ```mermaid
 flowchart LR
-  A["① 定标与测光<br/>齿孔倍率 + 14-bit RAW 包围测光<br/>+ 空白灯板平场暗角校准"] --> B["② 自由推片采集<br/>ORB 实时追踪 + 缺口雷达<br/>+ Deferred-CR2 3×±2EV 包围"]
-  B --> C["③ 线性 HDR 融合拼接<br/>平场除暗角 + 32-bit Float HDR<br/>+ SIFT+Kabsch 刚体流式融合"]
-  C --> D["比尔-朗伯密度域引擎<br/>积分密度 → 3×3 解串扰 → RA-4 S曲线<br/>HS-1800 / SP-3000 / X5 × 16 款胶卷"]
-  D --> E["16-bit TIFF / 95% JPG<br/>46ms 三滑块微调 · 自动画框裁切<br/>整卷片基锁定 · 水平镜像"]
-  D --> F["Apple XDR 真 HDR<br/>16-bit Rec.2020 PQ PNG (cICP)<br/>+ 10-bit PQ AVIF (600-1600 nit)"]
+  S1["① 拍空白灯板<br/>不放底片，生成平场<br/>（倍率不变可长期复用）"] --> S2["② 拍本卷空白片头<br/>定本卷快门/ISO/光圈<br/>点击「仅锁片基 B」"]
+  S2 --> S3["③ 防漂移护栏开拍<br/>手推缺口雷达 + HDR 包围<br/>拨盘漂移自动急停拦截"]
+  S3 --> S4["④ 线性融合与刚体拼接<br/>先 HDR 融合再浮电平场<br/>输出 16/32-bit 线性母版"]
+  S4 --> S5["⑤ 三模式出片 & 配方留底<br/>经验风格 / 光谱先验 / 实测标定<br/>每张成片独立 .recipe.json"]
 ```
 
-### 七大核心能力
-
-1. **自由边拍边拼 & 实时缺口雷达（Free-Scan & Gap Radar）**
-   无需死板对齐坐标网格。拍下首张后双手随手平移片夹，屏幕实时拼出缩略全景并用红色缺口雷达标出未覆盖区域，停稳防抖达标即自动触发快门（亦保留传统蛇形固定网格模式）。
-2. **14-bit Bayer RAW + 硬件 EXIF 包围感知测光**
-   实时 64-bin RGB 直方图监控；拍摄 1 张不占格校准 RAW 即可直读 14-bit 拜耳通道分位数（`P50 / P92 / P99.9`）与文件头硬件 EXIF 快门时长，区分「单张零削波 ETTR」与「多档 HDR 包围测光」，内置单调收敛防摇摆锁。
-3. **Deferred-CR2 可靠 USB 联机 & 32-bit 浮点线性 HDR 融合**
-   自动驱动相机在静止机位完成 `3 张 (±1.5 / ±2.0 EV)` 或 `5 张 (±1.5 EV)` 多档快门连拍；默认开启 **Deferred-CR2** 模式（拍摄时仅回传 `0 EV` 预览 JPG 提速防 USB 拥塞，拼接前自动 USB 批量回传或读卡器一键导入 CR2），逐通道剔除暗电流与饱和削波，融合为 `IEEE float32` 线性辐射度图块。
-4. **空白灯板平场暗角校准（Flat-Field Calibration）& SIFT+Kabsch 刚体拼接**
-   拍摄 1 张空白灯板即可生成高斯平滑归一化平场增益图，在解码阶段逐通道消除微距镜头暗角与灯板亮度不均；随后通过 SIFT + Kabsch 全局刚体平差校正手推微旋角（`±5°`），流式 `Lanczos4` 羽化输出 6,000 万至数亿像素无损线性 TIFF 母版。
-5. **对数密度域去色罩与风格引擎（3 大扫描仪风格 × 16 款胶卷风格预设）**
-   直接在对数光密度空间执行 3×3 经验解串扰矩阵（行和为 1 保持中性灰稳定）与经验肩部/趾部特征曲线反相，全尺寸 6,000 万像素 16-bit 出片仅需约 **7.5 秒**（零外部依赖，同时支持加载实测 `.filmdesk_calib.json` 标定配置，完整保留一键「打开 Darktable GUI 精修」出口，且每次出片自动保存独立 `<output_filename>.recipe.json` 以便 100% 复算）。
-   - **内置 16 款胶卷风格预设（按品牌筛选，参数化审美曲线，非逐卷实测光谱模型）**：
-     - **富士 Fuji**：`Fuji C400`、`Superia X-TRA 400`、`Fuji C200`、`Pro 400H`、`Natura 1600`
-     - **柯达 Kodak**：`Portra 160/400`、`Portra 800`、`Gold 200`、`UltraMax 400`、`ColorPlus 200`、`Ektar 100`
-     - **电影卷 Cine**：`CineStill 400D / Vision3 250D`、`CineStill 800T / Vision3 500T`
-     - **黑白 B&W**：`Ilford HP5 / FP4`、`Kodak Tri-X 400 / Acros`
-     - **默认基准**：`诺日士标准中性`
-6. **暗房 46ms 实时微调 · 自动画框裁切 · 全参数整卷锁定 · 关闭高光中和 · 药膜面镜像**
-   - **暗房三滑块**：`曝光 (±1.5 EV)`、`色温 (冷↔暖)`、`色调 (绿↔品红)`，拖动后 **46 毫秒** 实时刷新预览，正式出片 TIFF 与 XDR 自动同步；
-   - **一键自动紧贴画框裁切（Auto Frame Crop）**：单调栈最大有效内接矩形算法自动裁掉四边片夹黑框与齿孔毛刺；
-   - **全参数整卷锁定（Roll-Lock Full Recipe）**：支持「先单独测空白片基，再以代表画格全参数锁整卷（固定片基 `Dmin` + 黑位 + 通道斜率 + 白点 + XDR 锚点，并绑定翻拍快门/ISO/平场文件 SHA-256，变更时自动告警）」与「仅锁片基」，确保同卷相同灰块零漂移；同时提供 **「关闭自动高光中和」** 开关（固定通道斜率为 1，配合独立实测片基或全参数锁卷时可避免夕阳、暖光室内与蓝调雪地被逐帧中和）；
-   - **药膜面水平镜像回正**：药膜面朝上翻拍获最佳锐度、防牛顿环，导出自动水平镜像回正。
-7. **Apple XDR 真 HDR 交付（Rec.2020 · PQ ST 2084）**
-   共享同一套物理密度域引擎、扫描仪内核、自动裁切与暗房微调，直出注入 W3C PNGv3 `cICP (9/16/0/1)` + `cLLI` + `mDCV` 元数据的 16-bit Rec.2020 PQ PNG 及可选 10-bit PQ AVIF，在 MacBook Pro / Pro Display XDR / iPhone 上直接激发 600–1600 nit 硬件高光。
+1. **先拍光源（平场）**：不放底片，固定光圈与微距倍率，对空白灯板拍 1 张校准 RAW 并生成平场（不换镜头和倍率可一直复用）。
+2. **再拍片基（每卷 1 次）**：移至冲洗好的未曝光透明橙色片头，测光定好本卷固定快门/ISO/光圈，点击锁定本卷真实片基 $B_c$，默认开启**拍摄期防漂移硬拦截**（锁卷状态原子保存至工作区 `roll_state.json`，连扫下一格与重启 App 均不丢失）。
+3. **固定条件翻拍画格**：正常推片采集与拼接；若未做色卡标定，挑 1 张曝光正常的代表格点「全参数锁整卷」（保留已测片基 $B_c$，固定黑位/白点/斜率/XDR 锚点），随后整卷零漂移批量出片；若已用同款胶卷拍过 ColorChecker，直接加载或通过 App 4 角向导拟合 `.filmdesk_calib.json` 启用 `calibrated` 引擎。
 
 ---
 
-## 相机兼容性与社区共建列表
+## 核心能力
 
-FilmDesk 底层基于 `libgphoto2`，理论上支持绝大多数具备实时取景与 M 档快门控制的单反/微单相机：
+1. **自由边拍边拼 & 缺口雷达（Free-Scan & Gap Radar）**
+   首张拍摄后手推片夹，实时 ORB 追踪并拼接缩略全景、标出未覆盖缺口，停稳达标自动触发快门（亦保留传统固定网格模式）。
+2. **14-bit Bayer RAW / EXIF 测光与 Deferred-CR2 可靠联机**
+   直读 14-bit RAW 通道分位数与文件头硬件 EXIF 快门时长，支持单张 ETTR 与 `3×/5×` 多档快门包围；默认开启 **Deferred-CR2**（拍时仅回传 `0 EV` 预览 JPG 降低 USB 堵塞风险，拼接前自动 USB 批量回传或从读卡器目录秒拷导入）。
+3. **融合后浮点平场校正 & SIFT+Kabsch 刚体拼接**
+   HDR 包围先按原始 `uint16` 读数完成饱和剔除与加权融合，再在 `float32` 域乘算平场增益（避免 `< 1.0` 平场增益掩盖高光削波）；随后通过 SIFT + Kabsch 全局刚体平差校正手推微旋角并流式输出 16/32-bit 线性 TIFF 母版。
+4. **拍摄期防漂移护栏 & 全参数整卷锁定**
+   - 绑定快门、ISO、光圈与平场文件 **SHA-256**（直接解析 `libgphoto2` 真实嵌套相机字段）；锁卷期间拦截软件误改曝光参数，每格首拍前核对机身当前读数，拨盘被误碰或平场文件被替换即自动急停告警；
+   - 全参数锁整卷保留此前实测的空白片基，禁止误用纯空白格定全卷阶调；提供「关闭高光自动中和」开关（固定斜率为 `1.0`）。
+5. **三套解耦的色彩渲染模式 + 独立可复算配方**
+   - **① 经验风格（`density`）**：对数光密度域反相，内置 3 种扫描仪参考风格 × 16 款胶卷风格起点（Fuji / Kodak / 电影卷 / 黑白），支持 46ms 实时曝光/色温/色调微调、自动紧贴画框裁切与药膜面水平镜像；
+   - **② 相机光谱先验（`theoretical_prior`）**：内置 **52 款实测相机光谱灵敏度（Apache-2.0，来自 `rawtoaces-data`）** 与 **8 种 CIE 015:2018 标准光源（BSD-3-Clause，来自 `colour-science`）**，提供蓝通道衰减诊断与可调阻尼强度（`0–100%`）的理论解串扰矩阵；
+   - **③ 实测色卡标定（`calibrated`）**：内置官方 **ColorChecker24（2014 年 11 月前/后两版 D50 Lab + Bradford 色适应）** 与纯 NumPy **ISO/CIE 11664-6 CIEDE2000** 评测内核；桌面端内置**可视化 4 角点选向导**（带凸四边形/越界/同图 SHA-256 校验与跨曝光截断前 EV 归一评测），一键生成并启用 `.filmdesk_calib.json`（预览与 SDR 导出与 Python 逐像素一致，损坏配置直接报错不静默降级）；
+   - 每份输出自动写入独立的 `<output_filename>.recipe.json`（含输入与配置 SHA-256、引擎版本与完整权重，同名 TIFF 与 JPEG 互不覆盖），同时保留 Darktable GUI 手动精修出口。
+6. **Rec.2020 PQ HDR 输出（Apple XDR 显示支持）**
+   在经验密度引擎下可导出注入 W3C PNGv3 `cICP (9/16/0/1)` + `cLLI` + `mDCV` 元数据的 16-bit Rec.2020 PQ PNG（及可选 10-bit AVIF）；启用 SDR 色卡标定配置时明确阻止静默降级导出 XDR。
 
-| 机型 | 状态 | 说明 |
-| :--- | :---: | :--- |
-| **Canon EOS 5D Mark II** | ✅ 实机完全认证 | 已完成实时取景、Deferred-CR2、3×±2EV HDR 包围与 60MP+ 拼接全链路实机验证 |
-| **Canon EOS R / R5 / R6 / 5D3 / 5D4 / 6D** | 🟡 欢迎实机验证 | 同属 Canon EOS PTP 协议家族，欢迎跑 `main.py probe` 提交适配 PR |
-| **Sony A7R IV / A7R V / A7 IV / A7C II** | 🟡 急需社区适配 | 欢迎提交传感器参数与 `libgphoto2` 快门/PC Remote 实测配置 |
-| **Nikon Z7 / Z8 / Z6 II / D850** | 🟡 急需社区适配 | 欢迎提交 `probe` 报告与包围快门命名映射 |
-| **Fujifilm X-T5 / X-H2 / GFX 50S / 100S** | 🟡 急需社区适配 | 欢迎补充中画幅 GFX 实机配置与胶卷对标 |
+---
 
-👉 详见 **[CONTRIBUTING.md](CONTRIBUTING.md)**：哪怕只提交一份 `main.py probe` 脱敏报告或一组「翻拍 RAW + 冲印店扫描」对照样片，都能直接帮助所有同机型/同胶卷玩家！
+## 相机兼容性与内置光谱库
+
+- **USB 联机采集**基于 `libgphoto2`：目前 **Canon EOS 5D Mark II** 已完成全链路实机验证；其余 Canon EOS、Sony、Nikon、Fujifilm 机身欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 `main.py probe` 脱敏报告协助适配。
+- **相机光谱灵敏度先验库（Apache-2.0）**已内置 **52 款主流机身**（涵盖 Canon 5D/5D2/5D3/5D4/5DS/R/R5/R6/1DX2、Nikon D700/D800E/D810/D850/Z f、Sony A7 III/IV/C II/R II–IV/S II–III/A9/A6400、Fujifilm X-T3/X-T4/GFX 100 等，运行 `python main.py list-priors` 查看完整清单）。
 
 ---
 
@@ -112,26 +97,30 @@ FilmDesk 底层基于 `libgphoto2`，理论上支持绝大多数具备实时取�
 
 ```text
 filmdesk/
-├── README.md                    # 项目总览与实拍对比
-├── CONTRIBUTING.md              # 新机型 / 新胶卷 / 扫描仪标定贡献指南
-├── llms.txt                     # 面向 AI Agent 与搜索引擎的结构化项目索引
+├── README.md                        # 项目说明、工作流与科学边界
+├── CONTRIBUTING.md                  # 实测标定征集、新机型适配与 PR 指南
+├── THIRD_PARTY_LICENSES.md          # Apache-2.0 / BSD-3-Clause 上游数据许可与署名
+├── llms.txt                         # 面向 AI Agent 的结构化项目索引
 ├── docs/
-│   ├── PRD.md                   # 完整产品需求规格书
-│   └── assets/                  # 实拍样片与三大扫描仪内核对比图
-├── engine/                      # Python 3.12 本地相机 / 视觉 / HDR 拼接 / 物理调色 Sidecar 引擎
-│   ├── main.py                  # Sidecar CLI（serve / probe / linear / join / jpeg-qa / debug-capture）
+│   ├── PRD.md                       # 产品需求规格书
+│   ├── REFERENCES.md                # 学术论文、SMPTE/CIE 标准与开源项目引用
+│   ├── CALIBRATION_GUIDE.md         # 36 张实拍标定测试卷清单与 CLI/App 操作说明
+│   └── assets/                      # 实拍样片与对比图
+├── engine/                          # Python 3.12 本地相机 / 视觉 / HDR 拼接 / 色彩 Sidecar 引擎
+│   ├── main.py                      # CLI（serve / probe / linear / join / calibrate / evaluate / list-priors / spectral-prior）
 │   ├── filmdesk_engine/
-│   │   ├── config.py            # 机身配置白名单、画幅定义与视觉阈值预设
-│   │   ├── camera/              # libgphoto2 联机后端、Deferred-CR2 队列、多档快门包围控制
-│   │   ├── vision/              # 齿孔倍率定标、Bayer RAW/EXIF 测光、ORB 追踪、缺口覆盖雷达
-│   │   ├── stitch/              # 线性 RAW 解码、平场暗角校准、HDR 辐射融合、SIFT+Kabsch 流式拼接
-│   │   ├── color/               # 比尔-朗伯物理密度域引擎、3大扫描仪内核、16款预设、XDR PQ、Darktable 桥接
-│   │   ├── runtime.py           # 单持有者状态机、安全门禁、整卷片基锁与会话生命周期
-│   │   └── server.py            # 本地回环 FastAPI + WebSocket 实时推流与 REST API
-│   └── tests/                   # 104 项无硬件单元测试与端到端回归测试
-└── app/                         # Tauri 2 (Rust) + React 19 + TypeScript 独立桌面应用
-    ├── src/                     # 三阶段暗房工作台、实时取景 HUD、缺口雷达与正片检视灯箱
-    └── src-tauri/               # Rust Sidecar 进程守护、stdin/SIGTERM 优雅释放 USB、原生文件管理
+│   │   ├── config.py                # 机身配置白名单、画幅定义与视觉阈值
+│   │   ├── data/                    # 52 款相机 SSF（Apache-2.0）、8 种 CIE 光源与官方双版次 ColorChecker24（BSD-3-Clause）
+│   │   ├── camera/                  # libgphoto2 联机驱动、Deferred-CR2 与多档快门包围
+│   │   ├── vision/                  # 齿孔倍率定标、Bayer RAW/EXIF 测光、ORB 追踪与缺口雷达
+│   │   ├── stitch/                  # 线性 RAW 解码、HDR 融合、浮电平场与 SIFT+Kabsch 刚体拼接
+│   │   ├── color/                   # density_engine / colorimetry (CIEDE2000) / calibration / spectral_prior / xdr / darktable
+│   │   ├── runtime.py               # 单持有者状态机、roll_state.json 持久化与防漂移护栏
+│   │   └── server.py                # 本地回环 FastAPI + WebSocket 服务
+│   └── tests/                       # 119 项无硬件单元测试与端到端回归测试
+└── app/                             # Tauri 2 (Rust) + React 19 + TypeScript 桌面应用
+    ├── src/                         # 三步定标面板、实时取景、4 角色卡标定向导与三模式后期灯箱
+    └── src-tauri/                   # Rust Sidecar 进程守护、优雅释放 USB 与原生文件对话框
 ```
 
 ---
@@ -144,10 +133,10 @@ filmdesk/
 # USB 相机联机驱动（必需）
 brew install libgphoto2
 
-# 10-bit XDR AVIF 编码器（可选，未安装时仍原生输出 16-bit XDR PQ PNG）
+# 10-bit PQ AVIF 编码器（可选，未安装时仍输出 16-bit Rec.2020 PQ PNG）
 brew install libavif
 
-# Darktable 手动精修出口（可选，日常自动去色罩已内置物理密度引擎，不强依赖 Darktable）
+# Darktable 手动精修出口（可选，日常出片不依赖 Darktable）
 brew install --cask darktable
 ```
 
@@ -158,11 +147,11 @@ cd engine
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-# 运行 111 项无硬件自动化测试
+# 运行 119 项无硬件自动化测试
 PYTHONPATH=. .venv/bin/pytest -q
 ```
 
-### 3. 启动 Tauri 桌面工作台（自动拉起并守护本地引擎）
+### 3. 启动桌面工作台
 
 ```bash
 cd app
@@ -183,11 +172,11 @@ npm run tauri build
 
 ### 推荐机位设置（以 Canon EOS 5D Mark II 为例）
 1. 机身模式拨至 **`M`（手动曝光）**，驱动设为 **`Single`（单张）**，镜头切至 **`MF` 手动对焦**；
-2. 机身画质设为 **`RAW + M`** 或 **`RAW + L`**，存储目标在软件内设为 **`Memory card`**（CF/SD 卡始终保留完整硬件原片）；
-3. 开启 **「实时显示拍摄」+「曝光模拟」**，将 **「自动关闭电源」设为「关」**；
-4. 底片建议**药膜面（哑光面）朝上**放置以防牛顿环并获最佳锐度，在步骤 ③ 勾选 **「药膜面水平镜像回正」** 即可。
+2. 机身画质设为 **`RAW + M`** 或 **`RAW + L`**，存储目标设为 **`Memory card`**（存储卡始终保留完整硬件原片）；
+3. 开启 **「实时显示拍摄」+「曝光模拟」**，关闭 **「自动关闭电源」**；
+4. 底片建议**药膜面（哑光面）朝上**放置以防牛顿环并获最佳锐度，在步骤 ③ 勾选 **「药膜面水平镜像回正」**。
 
-### 暗房全局快捷键
+### 全局快捷键
 
 | 快捷键 | 功能 |
 | :---: | :--- |
@@ -196,32 +185,33 @@ npm run tauri build
 | `A` | 开启 / 暂停推片自动快门 |
 | `I` | 切换实时取景与雷达缩略图的视觉反相预览 |
 | `G` | 显示 / 隐藏中心十字与起拍留边标线 |
-| `M` | 开启 / 关闭到位与快门完成提示音 |
-| `1` / `2` / `3` | 快速切换「① 定标测光 / ② 推片采集 / ③ 后期与 XDR」阶段 |
+| `M` | 开启 / 关闭提示音 |
+| `1` / `2` / `3` | 切换「① 定标测光 / ② 推片采集 / ③ 后期与 XDR」阶段 |
 
 ---
 
-## 数据安全设计铁律
+## 数据安全铁律
 
-1. **绝不自动重拍快门**：一旦下发快门指令，若遇 USB 超时或双文件未收齐立即停机告警，绝不静默补发第二次快门。
-2. **绝不删除相机存储卡文件**：全程不调用 `file_delete`，相机 CF/SD 卡始终保留完整硬件备份。
-3. **原子写盘与无损留底**：所有原片经临时 `.part` + `fsync` + 魔数校验后原子发布；退回补拍、中断残缺包围与删除历史组（移入系统废纸篓）均不直接抹除字节。
-4. **零遥测纯本地回环**：Sidecar 仅绑定 `127.0.0.1` 随机端口与一次性鉴权 Token；只读体检报告自动剥离机身序列号、机主与版权信息。
+1. **绝不自动重拍快门**：一旦下发快门指令，若遇 USB 超时或双文件未收齐立即停机告警，绝不静默重发快门。
+2. **绝不删除相机存储卡文件**：全程不调用 `file_delete`，相机存储卡始终保留完整备份。
+3. **原子写盘与无损留底**：所有原片与配置经临时文件 + 原子替换写入；退回补拍、中断残缺包围与删除历史组（移入废纸篓）均不直接粉碎字节。
+4. **纯本地回环零遥测**：Sidecar 仅绑定 `127.0.0.1` 随机端口与一次性鉴权 Token；只读体检报告自动剥离序列号、机主与版权信息。
 
 ---
 
-## 科学参考、实测标定与诚挚求助（References & Community Calibration）
+## 科学参考、实测标定与社区共建
 
-坦诚地说，FilmDesk 目前已经把线性采集、平场、HDR 融合、拼接、全参数锁整卷与 `CIEDE2000` 标定工具链做好了，但**单靠个人手头有限的机身、灯板与胶卷，远不足以建立起覆盖常见卷种的实测色彩标定库**。仓库中内置的 16 款胶卷与 3 款扫描仪预设目前仍是经验风格起点，距离严谨的实测还原还有很长的路要走。
+坦诚地说，FilmDesk 目前已经把线性采集、平场、HDR 融合、拼接、防漂移锁卷、公开相机光谱先验与 `CIEDE2000` 色卡标定工具链做好了，但**单靠个人手头有限的机身、灯板与胶卷，远不足以建立覆盖常见卷种的实测色彩标定库**。目前项目尚未发布某款具体胶卷的实拍 $\Delta E_{00}$ 精度声明。
 
-如果你恰好也在用相机翻拍胶片、手头有 ColorChecker 色卡或同底片的冲印店实扫对照，非常诚恳地邀请你加入一起完善这份开源标定数据——哪怕只是一卷胶片的实测数据或一条算法改进建议，都非常宝贵：
+如果你恰好也在用相机翻拍胶片，手头有 ColorChecker 色卡或同底片的冲印店实扫对照，非常诚恳地欢迎参与共建——哪怕只是一卷胶片的实测数据或一份 `main.py probe` 机身报告，都会直接帮助到其他玩家：
 
-- **[参与贡献与实测标定征集（CONTRIBUTING.md）](CONTRIBUTING.md)**：如何提交 `.filmdesk_calib.json` 标定文件、分享翻拍/机扫配对样片或适配新机身；
-- **[实测色卡标定指南（docs/CALIBRATION_GUIDE.md）](docs/CALIBRATION_GUIDE.md)**：完整的 36 张测试卷拍摄清单，以及 `main.py calibrate` / `main.py evaluate` 一键拟合与 $\Delta E_{00}$ 评测方法；
-- **[科学参考、行业标准与开源致谢（docs/REFERENCES.md）](docs/REFERENCES.md)**：列出支撑本项目物理模型的学术论文（Berns & Shyu 1994/1995、Trumpy & Flueckiger 2015、Luo et al. 2001 / Sharma et al. 2005 CIEDE2000）、SMPTE APD/ADX 标准与开源先驱项目（`agx-emulsion` / `spektrafilm`、`jackw01/scanlight`、`NegPy`、`colour-science`、`Darktable negadoctor` 等），并清晰标明当前已实现与待验证的能力边界。
+- **[参与贡献与实测标定征集（CONTRIBUTING.md）](CONTRIBUTING.md)**
+- **[实测色卡标定指南（docs/CALIBRATION_GUIDE.md）](docs/CALIBRATION_GUIDE.md)**
+- **[科学参考、行业标准与开源致谢（docs/REFERENCES.md）](docs/REFERENCES.md)**
+- **[第三方内置数据许可说明（THIRD_PARTY_LICENSES.md）](THIRD_PARTY_LICENSES.md)**
 
 ---
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE). Third-party bundled spectral/colorimetric datasets are redistributed under Apache-2.0 and BSD-3-Clause; see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
